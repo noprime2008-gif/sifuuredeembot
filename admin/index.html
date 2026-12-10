@@ -400,11 +400,41 @@
         } catch {}
       }
 
+      async function apiHeaders() {
+        const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
+        return {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        };
+      }
+
+      async function syncFromApi() {
+        try {
+          const headers = await apiHeaders();
+          const [chRes, coRes, taRes] = await Promise.all([
+            fetch('/api/channels', { cache: 'no-store' }),
+            fetch('/api/codes', { headers, cache: 'no-store' }),
+            fetch('/api/tasks', { cache: 'no-store' }),
+          ]);
+          const chData = await chRes.json();
+          if (Array.isArray(chData)) state.channels = chData;
+          else if (Array.isArray(chData?.channels)) state.channels = chData.channels;
+
+          const coData = await coRes.json();
+          if (Array.isArray(coData)) state.codes = coData;
+          else if (Array.isArray(coData?.codes)) state.codes = coData.codes;
+
+          const taData = await taRes.json();
+          if (Array.isArray(taData)) state.tasks = taData;
+          else if (Array.isArray(taData?.tasks)) state.tasks = taData.tasks;
+
+          renderAll();
+        } catch {}
+      }
+
       function attachRealtimeListeners() {
-        if (!rtdb) {
-          toast('Missing databaseURL in /api/config', true);
-          return;
-        }
+        syncFromApi();
+        if (!rtdb) return;
 
         onValue(ref(rtdb, 'config/channels'), (snap) => {
           const val = snap.val();
@@ -424,7 +454,7 @@
             }));
           }
           renderAll();
-        });
+        }, () => {});
 
         onValue(ref(rtdb, 'config/vplink'), (snap) => {
           const val = snap.val() || {};
@@ -435,7 +465,7 @@
             cooldown_seconds: Number(val.cooldown_seconds ?? val.vplink_cooldown_seconds ?? 86400),
           };
           renderAll();
-        });
+        }, () => {});
 
         onValue(ref(rtdb, 'config'), (snap) => {
           const val = snap.val() || {};
@@ -446,30 +476,30 @@
             welcome_message: val.welcome_message || 'Welcome to VaultDrop!',
           };
           renderAll();
-        });
+        }, () => {});
 
         onValue(ref(rtdb, 'codes'), (snap) => {
           const val = snap.val() || {};
           state.codes = Object.entries(val).map(([id, v]) => ({ ...v, id }));
           renderAll();
-        });
+        }, () => {});
 
         onValue(ref(rtdb, 'tasks'), (snap) => {
           const val = snap.val() || {};
           state.tasks = Object.entries(val).map(([id, v]) => ({ ...v, id }));
           renderAll();
-        });
+        }, () => {});
 
         onValue(ref(rtdb, 'users'), (snap) => {
           const val = snap.val() || {};
           state.users = Object.entries(val).map(([id, v]) => ({ ...v, telegram_id: id }));
           renderAll();
-        });
+        }, () => {});
 
         onValue(ref(rtdb, 'vplink_tokens'), (snap) => {
           state.tokens = Object.values(snap.val() || {});
           renderAll();
-        });
+        }, () => {});
       }
 
       function renderAll() {
@@ -509,7 +539,11 @@
           delBtn.className = 'text-xs text-red-400 hover:underline';
           delBtn.textContent = 'Delete';
           delBtn.onclick = async () => {
-            await rtdbRemove(ref(rtdb, `codes/${c.id}`));
+            await fetch(`/api/codes/${encodeURIComponent(c.id)}`, {
+              method: 'DELETE',
+              headers: await apiHeaders(),
+            });
+            await syncFromApi();
             checkServerHealth();
           };
           td5.appendChild(delBtn);
@@ -533,7 +567,13 @@
           const del = document.createElement('button');
           del.className = 'text-xs text-red-400 hover:underline';
           del.textContent = 'Delete';
-          del.onclick = () => rtdbRemove(ref(rtdb, `tasks/${t.id}`));
+          del.onclick = async () => {
+            await fetch(`/api/tasks/${encodeURIComponent(t.id)}`, {
+              method: 'DELETE',
+              headers: await apiHeaders(),
+            });
+            await syncFromApi();
+          };
           row.append(left, del);
           tList.appendChild(row);
         });
@@ -556,7 +596,11 @@
             rm.className = 'text-xs text-red-400 hover:underline';
             rm.textContent = 'Remove';
             rm.onclick = async () => {
-              await rtdbRemove(ref(rtdb, `config/channels/${ch.key}`));
+              await fetch(`/api/channels/${encodeURIComponent(ch.key)}`, {
+                method: 'DELETE',
+                headers: await apiHeaders(),
+              });
+              await syncFromApi();
               checkServerHealth();
             };
             row.append(left, rm);
@@ -615,34 +659,43 @@
 
       el('saveCodesBtn').addEventListener('click', async () => {
         const lines = el('bulkCodesInput').value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-        if (!lines.length || !rtdb) return;
-        const now = Date.now();
-        for (const code of lines) {
-          await rtdbSet(rtdbPush(ref(rtdb, 'codes')), {
-            code,
-            status: 'unused',
-            used_by: null,
-            used_at: null,
-            created_at: now,
-          });
+        if (!lines.length) return;
+        const res = await fetch('/api/codes', {
+          method: 'POST',
+          headers: await apiHeaders(),
+          body: JSON.stringify({ codes: lines }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          toast(data.error || 'Failed to save codes', true);
+          return;
         }
         el('bulkCodesInput').value = '';
-        toast(`Added ${lines.length} codes to /codes.`);
+        await syncFromApi();
+        toast(`Added ${data.count} codes to /codes.`);
         checkServerHealth();
       });
 
       el('taskForm').addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!rtdb) return;
-        await rtdbSet(rtdbPush(ref(rtdb, 'tasks')), {
-          title: el('taskTitleInput').value.trim(),
-          link: el('taskLinkInput').value.trim(),
-          button_text: el('taskBtnInput').value.trim() || 'Open Task',
-          points: Number(el('taskPointsInput').value) || 1,
-          is_active: el('taskActiveInput').checked,
-          created_at: Date.now(),
+        const res = await fetch('/api/tasks', {
+          method: 'POST',
+          headers: await apiHeaders(),
+          body: JSON.stringify({
+            title: el('taskTitleInput').value.trim(),
+            link: el('taskLinkInput').value.trim(),
+            button_text: el('taskBtnInput').value.trim() || 'Open Task',
+            points: Number(el('taskPointsInput').value) || 1,
+            is_active: el('taskActiveInput').checked,
+          }),
         });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          toast(data.error || 'Failed to save task', true);
+          return;
+        }
         e.target.reset();
+        await syncFromApi();
         toast('Task saved to /tasks.');
       });
 
@@ -660,15 +713,21 @@
 
       el('channelForm').addEventListener('submit', async (e) => {
         e.preventDefault();
-        if (!rtdb) return;
-        const channelId = el('channelIdInput').value.trim();
-        const inviteLink = el('channelLinkInput').value.trim();
-        const key = sanitizeKey(channelId);
-        await rtdbSet(ref(rtdb, `config/channels/${key}`), {
-          id: channelId,
-          invite_link: inviteLink,
+        const res = await fetch('/api/channels', {
+          method: 'POST',
+          headers: await apiHeaders(),
+          body: JSON.stringify({
+            id: el('channelIdInput').value.trim(),
+            invite_link: el('channelLinkInput').value.trim(),
+          }),
         });
+        const data = await res.json();
+        if (!res.ok || !data.success) {
+          toast(data.error || 'Failed to save channel', true);
+          return;
+        }
         e.target.reset();
+        await syncFromApi();
         toast('Channel added to /config/channels.');
         checkServerHealth();
       });

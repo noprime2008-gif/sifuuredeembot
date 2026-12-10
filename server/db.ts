@@ -88,7 +88,6 @@ function extractFirebaseConfigString(rawInput: string): Record<string, string> {
   const trimmed = rawInput.trim();
   if (!trimmed) return {};
 
-  // 1. Try strict JSON first
   try {
     const parsed = JSON.parse(trimmed);
     if (parsed && typeof parsed === 'object') {
@@ -98,7 +97,6 @@ function extractFirebaseConfigString(rawInput: string): Record<string, string> {
     // Fall through to JS object snippet extraction
   }
 
-  // 2. Extract object literal from pasted JS snippet (e.g. `const firebaseConfig = { ... };`)
   const objMatch =
     trimmed.match(/\{[^{}]*(?:apiKey|databaseURL|projectId)[^{}]*\}/) ||
     trimmed.match(/\{[^{}]*\}/);
@@ -119,7 +117,6 @@ function extractFirebaseConfigString(rawInput: string): Record<string, string> {
     }
   }
 
-  // 3. Key-by-key safe fallback for partial/non-standard snippets
   const keys = [
     'apiKey',
     'authDomain',
@@ -144,9 +141,6 @@ export function parseEnvFirebaseConfig(): Record<string, string> {
   let envCfg: Record<string, string> = {};
   if (process.env.FIREBASE_CONFIG) {
     envCfg = extractFirebaseConfigString(process.env.FIREBASE_CONFIG);
-    if (!Object.keys(envCfg).length) {
-      console.warn('[Firebase] FIREBASE_CONFIG env was set but no Firebase keys could be parsed.');
-    }
   }
 
   let fileCfg: Record<string, string> = {};
@@ -167,7 +161,7 @@ export function parseEnvFirebaseConfig(): Record<string, string> {
     '';
 
   if (databaseURL) {
-    merged.databaseURL = databaseURL;
+    merged.databaseURL = databaseURL.trim();
   }
   return merged;
 }
@@ -195,9 +189,15 @@ function normalizeChannels(rawChannels: unknown): ChannelConfig[] {
   return [];
 }
 
+function sanitizeRtdbKey(raw: string): string {
+  return raw.trim().replace(/[.$#\[\]\/]/g, '_').slice(0, 120) || `item_${Date.now()}`;
+}
+
 class FirebaseRealtimeStore {
   private rtdb: Database | null = null;
   private initError: string | null = null;
+  private hasServiceKey = false;
+  private hasDbUrl = false;
 
   constructor() {
     this.init();
@@ -206,21 +206,51 @@ class FirebaseRealtimeStore {
   private init() {
     const cfg = parseEnvFirebaseConfig();
     const databaseURL = cfg.databaseURL || '';
-    const projectId = cfg.projectId || process.env.GOOGLE_CLOUD_PROJECT || '';
+    this.hasDbUrl = Boolean(databaseURL);
+
+    let serviceAccount: Record<string, unknown> | null = null;
+    const rawSa = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+    if (rawSa) {
+      try {
+        serviceAccount = JSON.parse(rawSa);
+        if (serviceAccount && typeof serviceAccount.private_key === 'string') {
+          serviceAccount.private_key = serviceAccount.private_key.replace(/\\n/g, '\n');
+        }
+        this.hasServiceKey = Boolean(serviceAccount?.private_key && serviceAccount?.client_email);
+      } catch (err) {
+        this.initError = `Invalid FIREBASE_SERVICE_ACCOUNT JSON: ${(err as Error).message}`;
+        console.error('[RTDB]', this.initError);
+      }
+    }
+
+    const projectId =
+      (serviceAccount?.project_id as string | undefined) ||
+      cfg.projectId ||
+      process.env.GOOGLE_CLOUD_PROJECT ||
+      '';
 
     if (!databaseURL) {
       this.initError =
+        this.initError ||
         'FIREBASE_DATABASE_URL is not configured. Set FIREBASE_DATABASE_URL or FIREBASE_CONFIG.databaseURL.';
       console.error('[RTDB]', this.initError);
+      // Still initialize Firebase Admin App with projectId if available so verifyIdToken works
+      if (projectId && !getApps().length) {
+        try {
+          initializeApp({ projectId });
+        } catch {
+          // ignore
+        }
+      }
       return;
     }
 
     try {
       const app = getApps().length
         ? getApp()
-        : process.env.FIREBASE_SERVICE_ACCOUNT
+        : serviceAccount
           ? initializeApp({
-              credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)),
+              credential: cert(serviceAccount as Parameters<typeof cert>[0]),
               databaseURL,
               ...(projectId ? { projectId } : {}),
             })
@@ -231,7 +261,7 @@ class FirebaseRealtimeStore {
 
       this.rtdb = getDatabase(app);
       this.initError = null;
-      console.log(`[RTDB] Connected to ${databaseURL}`);
+      console.log(`[RTDB] Initialized for ${databaseURL} (service_key=${this.hasServiceKey})`);
     } catch (err) {
       this.initError = (err as Error).message;
       console.error('[RTDB] Initialization failed:', this.initError);
@@ -254,42 +284,16 @@ class FirebaseRealtimeStore {
     return this.initError;
   }
 
-  async checkHealth(): Promise<{
-    firebase_connected: boolean;
-    channels_count: number;
-    codes_count: number;
-    error?: string;
-  }> {
-    if (!this.rtdb) {
-      return {
-        firebase_connected: false,
-        channels_count: 0,
-        codes_count: 0,
-        error: this.initError || 'FIREBASE_DATABASE_URL not set',
-      };
-    }
-
-    try {
-      const [channelsSnap, codesSnap] = await Promise.all([
-        this.rtdb.ref('config/channels').once('value'),
-        this.rtdb.ref('codes').once('value'),
-      ]);
-      const channels = normalizeChannels(channelsSnap.val());
-      const codesObj = codesSnap.val() || {};
-      const codesCount = typeof codesObj === 'object' ? Object.keys(codesObj).length : 0;
-      return {
-        firebase_connected: true,
-        channels_count: channels.length,
-        codes_count: codesCount,
-      };
-    } catch (err) {
-      return {
-        firebase_connected: false,
-        channels_count: 0,
-        codes_count: 0,
-        error: (err as Error).message,
-      };
-    }
+  // Instant non-blocking health check (no await on Firebase)
+  getHealthInstant() {
+    return {
+      ok: true,
+      firebase_connected: Boolean(this.rtdb),
+      has_service_key: this.hasServiceKey,
+      has_db_url: this.hasDbUrl,
+      ...(this.initError ? { init_error: this.initError } : {}),
+      time: new Date().toISOString(),
+    };
   }
 
   async verifyAdminToken(idToken: string): Promise<{ uid: string; email: string } | null> {
@@ -310,6 +314,23 @@ class FirebaseRealtimeStore {
     const db = this.requireDb();
     const snap = await db.ref('config/channels').once('value');
     return normalizeChannels(snap.val());
+  }
+
+  async addChannel(channelId: string, inviteLink: string): Promise<ChannelConfig> {
+    const db = this.requireDb();
+    const cleanId = channelId.trim();
+    const cleanLink = inviteLink.trim();
+    const key = sanitizeRtdbKey(cleanId);
+    await db.ref(`config/channels/${key}`).set({
+      id: cleanId,
+      invite_link: cleanLink,
+    });
+    return { key, id: cleanId, invite_link: cleanLink };
+  }
+
+  async removeChannel(key: string): Promise<void> {
+    const db = this.requireDb();
+    await db.ref(`config/channels/${sanitizeRtdbKey(key)}`).remove();
   }
 
   async getVpLinkConfig(): Promise<VpLinkConfig> {
@@ -418,6 +439,22 @@ class FirebaseRealtimeStore {
     return val ? { ...val, id: taskId } : null;
   }
 
+  async saveTask(task: Omit<BotTask, 'id'>, existingId?: string): Promise<BotTask> {
+    const db = this.requireDb();
+    if (existingId) {
+      await db.ref(`tasks/${existingId}`).update(task);
+      return { ...task, id: existingId };
+    }
+    const taskRef = db.ref('tasks').push();
+    await taskRef.set(task);
+    return { ...task, id: taskRef.key as string };
+  }
+
+  async removeTask(taskId: string): Promise<void> {
+    const db = this.requireDb();
+    await db.ref(`tasks/${taskId}`).remove();
+  }
+
   async listCodes(): Promise<RedeemCode[]> {
     const db = this.requireDb();
     const snap = await db.ref('codes').once('value');
@@ -426,6 +463,32 @@ class FirebaseRealtimeStore {
       ...(data as Omit<RedeemCode, 'id'>),
       id,
     }));
+  }
+
+  async addCodes(codes: string[]): Promise<RedeemCode[]> {
+    const db = this.requireDb();
+    const now = Date.now();
+    const created: RedeemCode[] = [];
+    for (const raw of codes) {
+      const clean = raw.trim();
+      if (!clean) continue;
+      const codeRef = db.ref('codes').push();
+      const item: Omit<RedeemCode, 'id'> = {
+        code: clean,
+        status: 'unused',
+        used_by: null,
+        used_at: null,
+        created_at: now,
+      };
+      await codeRef.set(item);
+      created.push({ id: codeRef.key as string, ...item });
+    }
+    return created;
+  }
+
+  async removeCode(codeId: string): Promise<void> {
+    const db = this.requireDb();
+    await db.ref(`codes/${codeId}`).remove();
   }
 
   async claimNextUnusedCode(userId: string, pointsUsed: number): Promise<RedeemCode | null> {

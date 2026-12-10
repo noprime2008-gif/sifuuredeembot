@@ -37,13 +37,7 @@ import {
   INITIAL_SETTINGS,
   INITIAL_VPLINK,
   VpLinkSettings,
-  addBulkCodesToRtdb,
-  addChannelToRtdb,
-  removeChannelFromRtdb,
-  removeCodeFromRtdb,
-  removeTaskFromRtdb,
   saveBotSettingsToRtdb,
-  saveTaskToRtdb,
   saveVpLinkToRtdb,
   subscribeAdminRealtime,
   updateUserInRtdb,
@@ -106,10 +100,13 @@ function AdminConsole() {
 
   // Health state
   const [health, setHealth] = useState<{
+    ok?: boolean;
     firebase_connected: boolean;
-    channels_count: number;
-    codes_count: number;
+    has_service_key?: boolean;
+    has_db_url?: boolean;
+    init_error?: string | null;
     bot_active?: boolean;
+    time?: string;
     error?: string;
   } | null>(null);
 
@@ -143,11 +140,39 @@ function AdminConsole() {
   async function refreshHealth() {
     try {
       const res = await fetch('/api/health', { cache: 'no-store' });
-      if (res.ok) {
-        setHealth(await res.json());
-      }
+      const data = await res.json();
+      setHealth(data);
+    } catch (err) {
+      setHealth({
+        ok: false,
+        firebase_connected: false,
+        error: (err as Error).message || 'Health request failed',
+      });
+    }
+  }
+
+  async function syncFromServerApi(currentUser: User) {
+    try {
+      const idToken = await currentUser.getIdToken();
+      const headers = { Authorization: `Bearer ${idToken}` };
+      const [chRes, coRes, taRes] = await Promise.all([
+        fetch('/api/channels', { cache: 'no-store' }),
+        fetch('/api/codes', { headers, cache: 'no-store' }),
+        fetch('/api/tasks', { cache: 'no-store' }),
+      ]);
+      const chData = await chRes.json();
+      if (Array.isArray(chData)) setChannels(chData);
+      else if (Array.isArray(chData?.channels)) setChannels(chData.channels);
+
+      const coData = await coRes.json();
+      if (Array.isArray(coData)) setCodes(coData);
+      else if (Array.isArray(coData?.codes)) setCodes(coData.codes);
+
+      const taData = await taRes.json();
+      if (Array.isArray(taData)) setTasks(taData);
+      else if (Array.isArray(taData?.tasks)) setTasks(taData.tasks);
     } catch {
-      // ignore network error during health poll
+      // Non-fatal if server RTDB is still connecting
     }
   }
 
@@ -181,6 +206,7 @@ function AdminConsole() {
         } else {
           setUser(currentUser);
           setAuthError(null);
+          syncFromServerApi(currentUser);
         }
       } else {
         setUser(null);
@@ -202,7 +228,9 @@ function AdminConsole() {
       onUsers: setUsers,
       onTokens: setTokens,
       onHistory: setHistory,
-      onError: (err) => showToast(`Firebase RTDB error: ${err.message}`, 'err'),
+      onError: () => {
+        // Fallback silently to server API sync when RTDB client rules restrict direct browser reads
+      },
     });
     return unsub;
   }, [authReady, user?.uid, fbBundle]);
@@ -291,15 +319,25 @@ function AdminConsole() {
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
-    if (!lines.length) {
+    if (!lines.length || !user) {
       showToast('Paste at least one redeem code first.', 'err');
       return;
     }
     try {
-      const rtdb = requireRtdb();
-      const count = await addBulkCodesToRtdb(rtdb, lines);
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/codes', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ codes: lines }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save codes');
       setBulkCodesText('');
-      showToast(`Added ${count} codes to Firebase /codes.`);
+      await syncFromServerApi(user);
+      showToast(`Added ${data.count} codes to Firebase /codes.`);
       refreshHealth();
     } catch (err) {
       showToast((err as Error).message, 'err');
@@ -307,8 +345,16 @@ function AdminConsole() {
   }
 
   async function handleDeleteCode(codeId: string) {
+    if (!user) return;
     try {
-      await removeCodeFromRtdb(requireRtdb(), codeId);
+      const idToken = await user.getIdToken();
+      const res = await fetch(`/api/codes/${encodeURIComponent(codeId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete code');
+      await syncFromServerApi(user);
       showToast('Code deleted.');
       refreshHealth();
     } catch (err) {
@@ -318,23 +364,30 @@ function AdminConsole() {
 
   async function handleSaveTask(e: React.FormEvent) {
     e.preventDefault();
-    if (!taskTitle.trim() || !taskLink.trim()) {
+    if (!taskTitle.trim() || !taskLink.trim() || !user) {
       showToast('Task title and link are required.', 'err');
       return;
     }
     try {
-      await saveTaskToRtdb(
-        requireRtdb(),
-        {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/tasks', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          id: editingTaskId || undefined,
           title: taskTitle.trim(),
           link: taskLink.trim(),
           button_text: taskButtonText.trim() || 'Open Task',
           points: Math.max(0, Number(taskPoints) || 1),
           is_active: taskActive,
-        },
-        editingTaskId || undefined,
-        editingTaskCreatedAt
-      );
+          created_at: editingTaskCreatedAt,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save task');
       setEditingTaskId(null);
       setEditingTaskCreatedAt(undefined);
       setTaskTitle('');
@@ -342,6 +395,7 @@ function AdminConsole() {
       setTaskButtonText('Open Task');
       setTaskPoints('2');
       setTaskActive(true);
+      await syncFromServerApi(user);
       showToast('Task saved to Firebase /tasks.');
     } catch (err) {
       showToast((err as Error).message, 'err');
@@ -359,19 +413,28 @@ function AdminConsole() {
   }
 
   async function handleToggleTaskActive(t: AdminTaskRecord) {
+    if (!user) return;
     try {
-      await saveTaskToRtdb(
-        requireRtdb(),
-        {
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/tasks', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          id: t.id,
           title: t.title,
           link: t.link,
           button_text: t.button_text,
           points: t.points,
           is_active: !t.is_active,
-        },
-        t.id,
-        t.created_at
-      );
+          created_at: t.created_at,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to update task');
+      await syncFromServerApi(user);
       showToast(`Task ${!t.is_active ? 'enabled' : 'disabled'}.`);
     } catch (err) {
       showToast((err as Error).message, 'err');
@@ -379,8 +442,16 @@ function AdminConsole() {
   }
 
   async function handleDeleteTask(taskId: string) {
+    if (!user) return;
     try {
-      await removeTaskFromRtdb(requireRtdb(), taskId);
+      const idToken = await user.getIdToken();
+      const res = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete task');
+      await syncFromServerApi(user);
       showToast('Task deleted.');
     } catch (err) {
       showToast((err as Error).message, 'err');
@@ -409,14 +480,28 @@ function AdminConsole() {
 
   async function handleAddChannel(e: React.FormEvent) {
     e.preventDefault();
-    if (!newChannelId.trim() || !newChannelLink.trim()) {
+    if (!newChannelId.trim() || !newChannelLink.trim() || !user) {
       showToast('Channel ID and Invite Link are required.', 'err');
       return;
     }
     try {
-      await addChannelToRtdb(requireRtdb(), newChannelId, newChannelLink);
+      const idToken = await user.getIdToken();
+      const res = await fetch('/api/channels', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          id: newChannelId.trim(),
+          invite_link: newChannelLink.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to save channel');
       setNewChannelId('');
       setNewChannelLink('');
+      await syncFromServerApi(user);
       showToast('Channel saved to Firebase /config/channels.');
       refreshHealth();
     } catch (err) {
@@ -425,8 +510,16 @@ function AdminConsole() {
   }
 
   async function handleRemoveChannel(channelKey: string) {
+    if (!user) return;
     try {
-      await removeChannelFromRtdb(requireRtdb(), channelKey);
+      const idToken = await user.getIdToken();
+      const res = await fetch(`/api/channels/${encodeURIComponent(channelKey)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Failed to delete channel');
+      await syncFromServerApi(user);
       showToast('Channel removed from Firebase /config/channels.');
       refreshHealth();
     } catch (err) {
