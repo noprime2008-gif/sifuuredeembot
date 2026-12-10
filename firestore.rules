@@ -1,0 +1,183 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.token.email == 'noprime2008@gmail.com'
+          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    function isValidUser(data) {
+      return data.keys().hasAll([
+        'telegram_id', 'username', 'points', 'referrals_count',
+        'has_verified', 'completed_tasks', 'last_redeem', 'last_vplink',
+        'is_banned', 'joined_at'
+      ])
+      && data.keys().hasOnly([
+        'telegram_id', 'username', 'points', 'referrals_count', 'referred_by',
+        'has_verified', 'completed_tasks', 'last_redeem', 'last_vplink',
+        'is_banned', 'joined_at'
+      ])
+      && isValidId(data.telegram_id)
+      && data.username is string && data.username.size() <= 128
+      && data.points is number && data.points >= 0 && data.points <= 1000000
+      && data.referrals_count is number && data.referrals_count >= 0 && data.referrals_count <= 1000000
+      && (!('referred_by' in data) || data.referred_by == null || (data.referred_by is string && data.referred_by.size() <= 64))
+      && data.has_verified is bool
+      && data.completed_tasks is list && data.completed_tasks.size() <= 200
+      && (data.completed_tasks.size() == 0 || data.completed_tasks[0] is string)
+      && data.last_redeem is number && data.last_redeem >= 0
+      && data.last_vplink is number && data.last_vplink >= 0
+      && data.is_banned is bool
+      && data.joined_at is number && data.joined_at >= 0;
+    }
+
+    function isValidCode(data) {
+      return data.keys().hasAll(['code', 'status', 'created_at'])
+      && data.keys().hasOnly(['code', 'status', 'used_by', 'used_at', 'created_at'])
+      && data.code is string && data.code.size() >= 1 && data.code.size() <= 128
+      && data.status in ['unused', 'used']
+      && (!('used_by' in data) || data.used_by == null || (data.used_by is string && data.used_by.size() <= 64))
+      && (!('used_at' in data) || data.used_at == null || (data.used_at is number && data.used_at >= 0))
+      && data.created_at is number && data.created_at >= 0;
+    }
+
+    function isValidTask(data) {
+      return data.keys().hasAll(['title', 'link', 'button_text', 'points', 'is_active', 'created_at'])
+      && data.keys().hasOnly(['title', 'link', 'button_text', 'points', 'is_active', 'created_at'])
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+      && data.link is string && data.link.size() >= 1 && data.link.size() <= 512
+      && data.button_text is string && data.button_text.size() >= 1 && data.button_text.size() <= 64
+      && data.points is number && data.points >= 0 && data.points <= 10000
+      && data.is_active is bool
+      && data.created_at is number && data.created_at >= 0;
+    }
+
+    function isValidVpLinkToken(data) {
+      return data.keys().hasAll(['token', 'user_id', 'created_at', 'status'])
+      && data.keys().hasOnly(['token', 'user_id', 'created_at', 'completed_at', 'status', 'ip'])
+      && data.token is string && data.token.size() >= 8 && data.token.size() <= 128
+      && data.user_id is string && data.user_id.size() >= 1 && data.user_id.size() <= 64
+      && data.created_at is number && data.created_at >= 0
+      && (!('completed_at' in data) || data.completed_at == null || (data.completed_at is number && data.completed_at >= 0))
+      && data.status in ['pending', 'completed', 'used']
+      && (!('ip' in data) || data.ip == null || (data.ip is string && data.ip.size() <= 64));
+    }
+
+    function isValidRedeemHistory(data) {
+      return data.keys().hasAll(['user_id', 'code', 'points_used', 'timestamp'])
+      && data.keys().hasOnly(['user_id', 'code', 'points_used', 'timestamp'])
+      && data.user_id is string && data.user_id.size() >= 1 && data.user_id.size() <= 64
+      && data.code is string && data.code.size() >= 1 && data.code.size() <= 128
+      && data.points_used is number && data.points_used >= 0 && data.points_used <= 10000
+      && data.timestamp is number && data.timestamp >= 0;
+    }
+
+    function isValidConfig(data) {
+      return data.keys().hasAll(['redeem_cost', 'redeem_cooldown_seconds', 'vplink_points', 'vplink_cooldown_seconds', 'channels'])
+      && data.keys().hasOnly([
+        'redeem_cost', 'redeem_cooldown_seconds', 'vplink_points',
+        'vplink_cooldown_seconds', 'vplink_api_key', 'vplink_base_url',
+        'website_link', 'welcome_message', 'channels', 'updated_at'
+      ])
+      && data.redeem_cost is number && data.redeem_cost >= 1 && data.redeem_cost <= 10000
+      && data.redeem_cooldown_seconds is number && data.redeem_cooldown_seconds >= 0 && data.redeem_cooldown_seconds <= 864000
+      && data.vplink_points is number && data.vplink_points >= 0 && data.vplink_points <= 10000
+      && data.vplink_cooldown_seconds is number && data.vplink_cooldown_seconds >= 0 && data.vplink_cooldown_seconds <= 864000
+      && (!('vplink_api_key' in data) || (data.vplink_api_key is string && data.vplink_api_key.size() <= 256))
+      && (!('vplink_base_url' in data) || (data.vplink_base_url is string && data.vplink_base_url.size() <= 512))
+      && (!('website_link' in data) || (data.website_link is string && data.website_link.size() <= 512))
+      && (!('welcome_message' in data) || (data.welcome_message is string && data.welcome_message.size() <= 2000))
+      && data.channels is list && data.channels.size() <= 20
+      && (data.channels.size() == 0 || data.channels[0] is map)
+      && (!('updated_at' in data) || (data.updated_at is number && data.updated_at >= 0));
+    }
+
+    match /users/{telegramId} {
+      allow get: if isValidId(telegramId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(telegramId) && isAdmin() && isValidUser(incoming());
+      allow update: if isValidId(telegramId) && isAdmin() && isValidUser(incoming())
+        && incoming().telegram_id == existing().telegram_id
+        && incoming().joined_at == existing().joined_at;
+      allow delete: if isValidId(telegramId) && isAdmin();
+    }
+
+    match /codes/{codeId} {
+      allow get: if isValidId(codeId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(codeId) && isAdmin() && isValidCode(incoming());
+      allow update: if isValidId(codeId) && isAdmin() && isValidCode(incoming()) && incoming().created_at == existing().created_at;
+      allow delete: if isValidId(codeId) && isAdmin();
+    }
+
+    match /tasks/{taskId} {
+      allow get: if isValidId(taskId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(taskId) && isAdmin() && isValidTask(incoming());
+      allow update: if isValidId(taskId) && isAdmin() && isValidTask(incoming()) && incoming().created_at == existing().created_at;
+      allow delete: if isValidId(taskId) && isAdmin();
+    }
+
+    match /vplink_tokens/{tokenId} {
+      allow get: if isValidId(tokenId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(tokenId) && isAdmin() && isValidVpLinkToken(incoming());
+      allow update: if isValidId(tokenId) && isAdmin() && isValidVpLinkToken(incoming())
+        && incoming().token == existing().token
+        && incoming().user_id == existing().user_id
+        && incoming().created_at == existing().created_at;
+      allow delete: if isValidId(tokenId) && isAdmin();
+    }
+
+    match /redeem_history/{historyId} {
+      allow get: if isValidId(historyId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(historyId) && isAdmin() && isValidRedeemHistory(incoming());
+      allow update: if false;
+      allow delete: if isValidId(historyId) && isAdmin();
+    }
+
+    match /config/{configId} {
+      allow get: if isValidId(configId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(configId) && isAdmin() && isValidConfig(incoming());
+      allow update: if isValidId(configId) && isAdmin() && isValidConfig(incoming());
+      allow delete: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+  }
+}

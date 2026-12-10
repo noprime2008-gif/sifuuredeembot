@@ -1,0 +1,6 @@
+{
+  "name": "VaultDrop Bot & Admin Console",
+  "description": "Telegram Redeem Code Bot with Force-Join Verification, Anti-Bypass VPLink System, and Firebase Admin Web Panel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

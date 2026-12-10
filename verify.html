@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VPLink Verification — VaultDrop</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background-color: #020617;
+        color: #f1f5f9;
+        font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
+      }
+      .card {
+        width: 100%;
+        max-width: 460px;
+        background: #0f172a;
+        border: 1px solid #1e293b;
+        border-radius: 16px;
+        padding: 32px;
+      }
+      .brand {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 13px;
+        font-weight: 600;
+        color: #94a3b8;
+        letter-spacing: 0.02em;
+        margin-bottom: 20px;
+      }
+      .icon-box {
+        width: 52px;
+        height: 52px;
+        border-radius: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 24px;
+        margin-bottom: 20px;
+        background: #1e293b;
+        border: 1px solid #334155;
+      }
+      .icon-box.success {
+        background: rgba(22, 163, 74, 0.14);
+        border-color: rgba(22, 163, 74, 0.35);
+        color: #4ade80;
+      }
+      .icon-box.error {
+        background: rgba(220, 38, 38, 0.14);
+        border-color: rgba(220, 38, 38, 0.35);
+        color: #f87171;
+      }
+      h1 {
+        font-family: 'Plus Jakarta Sans', sans-serif;
+        font-size: 24px;
+        font-weight: 700;
+        line-height: 1.25;
+        margin: 0 0 10px 0;
+      }
+      p {
+        margin: 0 0 24px 0;
+        font-size: 15px;
+        line-height: 1.6;
+        color: #94a3b8;
+      }
+      .meta {
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 12px;
+        color: #64748b;
+        padding-top: 16px;
+        border-top: 1px solid #1e293b;
+        word-break: break-all;
+      }
+      .spinner {
+        width: 22px;
+        height: 22px;
+        border: 2.5px solid #334155;
+        border-top-color: #10b981;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card" role="main">
+      <div class="brand">VaultDrop Verification</div>
+      <div id="iconBox" class="icon-box" aria-hidden="true">
+        <div class="spinner"></div>
+      </div>
+      <h1 id="title">Verifying your session...</h1>
+      <p id="message">Checking your single-use VPLink verification token. Please wait a moment.</p>
+      <div id="meta" class="meta">Waiting for verification response</div>
+    </main>
+
+    <script>
+      (async function () {
+        const iconBox = document.getElementById('iconBox');
+        const titleEl = document.getElementById('title');
+        const messageEl = document.getElementById('message');
+        const metaEl = document.getElementById('meta');
+
+        const params = new URLSearchParams(window.location.search);
+        const token = (params.get('token') || '').trim();
+
+        if (!token) {
+          iconBox.className = 'icon-box error';
+          iconBox.textContent = '✕';
+          titleEl.textContent = 'Invalid Token';
+          messageEl.textContent = 'No verification token was provided in the link.';
+          metaEl.textContent = 'Token missing';
+          return;
+        }
+
+        try {
+          const response = await fetch('/api/verify-token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token }),
+          });
+          const data = await response.json();
+
+          if (response.ok && data.ok) {
+            iconBox.className = 'icon-box success';
+            iconBox.textContent = '✓';
+            titleEl.textContent = '✅ Success! Go back to Bot and click Verify';
+            messageEl.textContent =
+              'Your VPLink completion has been recorded. Return to the Telegram bot and tap "✅ Verify VPLink" to claim your points.';
+            metaEl.textContent = 'Token confirmed · Single-use session';
+          } else {
+            iconBox.className = 'icon-box error';
+            iconBox.textContent = '✕';
+            titleEl.textContent = data.error || 'Invalid Token';
+            messageEl.textContent =
+              data.detail || 'This token is expired, invalid, or has already been claimed.';
+            metaEl.textContent = 'Verification rejected';
+          }
+        } catch (err) {
+          iconBox.className = 'icon-box error';
+          iconBox.textContent = '✕';
+          titleEl.textContent = 'Verification Unavailable';
+          messageEl.textContent = 'Could not reach the verification server. Please retry from the Telegram bot.';
+          metaEl.textContent = 'Network error';
+        }
+      })();
+    </script>
+  </body>
+</html>

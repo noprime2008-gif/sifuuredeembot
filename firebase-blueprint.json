@@ -1,0 +1,135 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Telegram bot user record with points balance, referrals, cooldown timestamps, and ban status.",
+      "type": "object",
+      "properties": {
+        "telegram_id": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "maxLength": 128 },
+        "points": { "type": "number" },
+        "referrals_count": { "type": "number" },
+        "referred_by": { "type": "string", "maxLength": 64 },
+        "has_verified": { "type": "boolean" },
+        "completed_tasks": { "type": "array" },
+        "last_redeem": { "type": "number" },
+        "last_vplink": { "type": "number" },
+        "is_banned": { "type": "boolean" },
+        "joined_at": { "type": "number" }
+      },
+      "required": ["telegram_id", "username", "points", "referrals_count", "has_verified", "completed_tasks", "last_redeem", "last_vplink", "is_banned", "joined_at"]
+    },
+    "Code": {
+      "title": "Code",
+      "description": "Redeem code inventory item.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["unused", "used"] },
+        "used_by": { "type": "string", "maxLength": 64 },
+        "used_at": { "type": "number" },
+        "created_at": { "type": "number" }
+      },
+      "required": ["code", "status", "created_at"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "One-time earnable task configured by admin.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "link": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "button_text": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "points": { "type": "number" },
+        "is_active": { "type": "boolean" },
+        "created_at": { "type": "number" }
+      },
+      "required": ["title", "link", "button_text", "points", "is_active", "created_at"]
+    },
+    "VpLinkToken": {
+      "title": "VpLinkToken",
+      "description": "Single-use anti-bypass verification token for VPLink completions.",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "created_at": { "type": "number" },
+        "completed_at": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "completed", "used"] },
+        "ip": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["token", "user_id", "created_at", "status"]
+    },
+    "RedeemHistory": {
+      "title": "RedeemHistory",
+      "description": "Historical log of redeemed codes per user.",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "points_used": { "type": "number" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["user_id", "code", "points_used", "timestamp"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global bot, redeem, VPLink, and force-join channel configuration.",
+      "type": "object",
+      "properties": {
+        "redeem_cost": { "type": "number" },
+        "redeem_cooldown_seconds": { "type": "number" },
+        "vplink_points": { "type": "number" },
+        "vplink_cooldown_seconds": { "type": "number" },
+        "vplink_api_key": { "type": "string", "maxLength": 256 },
+        "vplink_base_url": { "type": "string", "maxLength": 512 },
+        "website_link": { "type": "string", "maxLength": 512 },
+        "welcome_message": { "type": "string", "maxLength": 2000 },
+        "channels": { "type": "array" },
+        "updated_at": { "type": "number" }
+      },
+      "required": ["redeem_cost", "redeem_cooldown_seconds", "vplink_points", "vplink_cooldown_seconds", "channels"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized admin registry entry.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 256 },
+        "role": { "type": "string", "enum": ["admin"] },
+        "created_at": { "type": "number" }
+      },
+      "required": ["email", "role", "created_at"]
+    }
+  },
+  "firestore": {
+    "/users/{telegramId}": {
+      "schema": { "$ref": "User" },
+      "description": "Telegram bot user documents keyed by Telegram user ID."
+    },
+    "/codes/{codeId}": {
+      "schema": { "$ref": "Code" },
+      "description": "Redeemable voucher codes and redemption status."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "Task" },
+      "description": "Admin-managed one-time Telegram/YouTube/Web tasks."
+    },
+    "/vplink_tokens/{tokenId}": {
+      "schema": { "$ref": "VpLinkToken" },
+      "description": "Single-use VPLink verification tokens."
+    },
+    "/redeem_history/{historyId}": {
+      "schema": { "$ref": "RedeemHistory" },
+      "description": "Audit log of code redemptions."
+    },
+    "/config/{configId}": {
+      "schema": { "$ref": "AppConfig" },
+      "description": "Bot and VPLink configuration documents (main)."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "AdminRecord" },
+      "description": "Authorized admin UIDs."
+    }
+  }
+}
