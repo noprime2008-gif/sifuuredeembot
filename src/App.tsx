@@ -16,32 +16,37 @@ import {
   Check,
   Ban,
   ShieldCheck,
-  RefreshCw,
   ExternalLink,
   Pencil,
 } from 'lucide-react';
 import {
-  auth,
-  ADMIN_EMAIL,
+  FirebaseClientBundle,
+  initFirebaseClient,
   loginWithEmail,
   loginWithGoogle,
   logoutAdmin,
 } from './lib/firebase';
 import {
   AdminCodeRecord,
-  AdminConfig,
   AdminRedeemHistoryRecord,
   AdminTaskRecord,
   AdminUserRecord,
   AdminVpTokenRecord,
-  INITIAL_CONFIG,
-  addBulkCodes,
-  fetchAllAdminData,
-  removeCode,
-  removeTask,
-  saveConfigDoc,
-  saveTaskDoc,
-  updateUserDoc,
+  BotSettings,
+  ChannelItem,
+  INITIAL_SETTINGS,
+  INITIAL_VPLINK,
+  VpLinkSettings,
+  addBulkCodesToRtdb,
+  addChannelToRtdb,
+  removeChannelFromRtdb,
+  removeCodeFromRtdb,
+  removeTaskFromRtdb,
+  saveBotSettingsToRtdb,
+  saveTaskToRtdb,
+  saveVpLinkToRtdb,
+  subscribeAdminRealtime,
+  updateUserInRtdb,
 } from './lib/adminStore';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
@@ -75,31 +80,44 @@ function formatTimestamp(ts?: number | null): string {
 }
 
 function AdminConsole() {
+  const [fbBundle, setFbBundle] = useState<FirebaseClientBundle | null>(null);
+  const [initError, setInitError] = useState<string | null>(null);
+
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [emailInput, setEmailInput] = useState(ADMIN_EMAIL);
+  const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
   const [signingIn, setSigningIn] = useState(false);
 
   const [section, setSection] = useState<SectionId>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const [config, setConfig] = useState<AdminConfig>(INITIAL_CONFIG);
+  // Real-time Firebase RTDB state
+  const [channels, setChannels] = useState<ChannelItem[]>([]);
+  const [vplink, setVplink] = useState<VpLinkSettings>(INITIAL_VPLINK);
+  const [settings, setSettings] = useState<BotSettings>(INITIAL_SETTINGS);
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
   const [codes, setCodes] = useState<AdminCodeRecord[]>([]);
   const [tasks, setTasks] = useState<AdminTaskRecord[]>([]);
   const [tokens, setTokens] = useState<AdminVpTokenRecord[]>([]);
   const [history, setHistory] = useState<AdminRedeemHistoryRecord[]>([]);
 
-  // Codes form state
+  // Health state
+  const [health, setHealth] = useState<{
+    firebase_connected: boolean;
+    channels_count: number;
+    codes_count: number;
+    bot_active?: boolean;
+    error?: string;
+  } | null>(null);
+
+  // Forms
   const [bulkCodesText, setBulkCodesText] = useState('');
   const [codeFilter, setCodeFilter] = useState<'all' | 'unused' | 'used'>('all');
   const [codeSearch, setCodeSearch] = useState('');
 
-  // Task form state
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [editingTaskCreatedAt, setEditingTaskCreatedAt] = useState<number | undefined>(undefined);
   const [taskTitle, setTaskTitle] = useState('');
@@ -108,15 +126,11 @@ function AdminConsole() {
   const [taskPoints, setTaskPoints] = useState('2');
   const [taskActive, setTaskActive] = useState(true);
 
-  // Channel form state
   const [newChannelId, setNewChannelId] = useState('');
   const [newChannelLink, setNewChannelLink] = useState('');
 
-  // Users search & point adjust state
   const [userSearch, setUserSearch] = useState('');
   const [pointAdjustMap, setPointAdjustMap] = useState<Record<string, string>>({});
-
-  // Test VPLink token preview
   const [testTokenResult, setTestTokenResult] = useState<{ token: string; verifyUrl: string } | null>(null);
 
   function showToast(text: string, type: 'ok' | 'err' = 'ok') {
@@ -126,14 +140,44 @@ function AdminConsole() {
     }, 3500);
   }
 
+  async function refreshHealth() {
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' });
+      if (res.ok) {
+        setHealth(await res.json());
+      }
+    } catch {
+      // ignore network error during health poll
+    }
+  }
+
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (currentUser) => {
+    let active = true;
+    initFirebaseClient()
+      .then((bundle) => {
+        if (!active) return;
+        setFbBundle(bundle);
+        setEmailInput(bundle.adminEmail);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setInitError((err as Error).message);
+      });
+    refreshHealth();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!fbBundle) return;
+    const unsub = onAuthStateChanged(fbBundle.auth, async (currentUser) => {
       if (currentUser) {
         const email = (currentUser.email || '').toLowerCase();
-        if (email !== ADMIN_EMAIL.toLowerCase()) {
-          await logoutAdmin();
+        if (email !== fbBundle.adminEmail.toLowerCase()) {
+          await logoutAdmin(fbBundle.auth);
           setUser(null);
-          setAuthError(`Access restricted. Only ${ADMIN_EMAIL} is authorized.`);
+          setAuthError(`Access restricted. Only ${fbBundle.adminEmail} is authorized.`);
         } else {
           setUser(currentUser);
           setAuthError(null);
@@ -144,43 +188,36 @@ function AdminConsole() {
       setAuthReady(true);
     });
     return unsub;
-  }, []);
+  }, [fbBundle]);
 
-  async function refreshAll() {
-    if (!user) return;
-    setLoading(true);
-    try {
-      const data = await fetchAllAdminData();
-      setConfig(data.config);
-      setUsers(data.users);
-      setCodes(data.codes);
-      setTasks(data.tasks);
-      setTokens(data.tokens);
-      setHistory(data.history);
-    } catch (err) {
-      showToast((err as Error).message || 'Failed to load data', 'err');
-    } finally {
-      setLoading(false);
-    }
-  }
-
+  // Attach real-time RTDB onValue listeners once admin is signed in
   useEffect(() => {
-    if (authReady && user) {
-      refreshAll();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authReady, user?.uid]);
+    if (!authReady || !user || !fbBundle?.rtdb) return;
+    const unsub = subscribeAdminRealtime(fbBundle.rtdb, {
+      onChannels: setChannels,
+      onVpLink: setVplink,
+      onSettings: setSettings,
+      onCodes: setCodes,
+      onTasks: setTasks,
+      onUsers: setUsers,
+      onTokens: setTokens,
+      onHistory: setHistory,
+      onError: (err) => showToast(`Firebase RTDB error: ${err.message}`, 'err'),
+    });
+    return unsub;
+  }, [authReady, user?.uid, fbBundle]);
 
   async function handleEmailLogin(e: React.FormEvent) {
     e.preventDefault();
+    if (!fbBundle) return;
     setAuthError(null);
-    if (emailInput.trim().toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
-      setAuthError(`Only ${ADMIN_EMAIL} can sign in to this admin panel.`);
+    if (emailInput.trim().toLowerCase() !== fbBundle.adminEmail.toLowerCase()) {
+      setAuthError(`Only ${fbBundle.adminEmail} can sign in to this admin panel.`);
       return;
     }
     setSigningIn(true);
     try {
-      await loginWithEmail(emailInput.trim(), passwordInput);
+      await loginWithEmail(fbBundle.auth, emailInput.trim(), passwordInput);
     } catch (err) {
       setAuthError((err as Error).message || 'Email sign-in failed.');
     } finally {
@@ -189,10 +226,11 @@ function AdminConsole() {
   }
 
   async function handleGoogleLogin() {
+    if (!fbBundle) return;
     setAuthError(null);
     setSigningIn(true);
     try {
-      await loginWithGoogle();
+      await loginWithGoogle(fbBundle.auth);
     } catch (err) {
       setAuthError((err as Error).message || 'Google sign-in failed.');
     } finally {
@@ -210,7 +248,9 @@ function AdminConsole() {
     const codesLeft = codes.filter((c) => c.status === 'unused').length;
     const totalRedeems = codes.filter((c) => c.status === 'used').length + history.length;
     const vplinkToday = tokens.filter(
-      (t) => (t.status === 'completed' || t.status === 'used') && (t.completed_at || t.created_at) >= dayMs
+      (t) =>
+        (t.status === 'completed' || t.status === 'used') &&
+        (t.completed_at || t.created_at) >= dayMs
     ).length;
 
     return { totalUsers, totalPointsGiven, codesLeft, totalRedeems, vplinkToday };
@@ -236,6 +276,15 @@ function AdminConsole() {
       .sort((a, b) => b.joined_at - a.joined_at);
   }, [users, userSearch]);
 
+  function requireRtdb() {
+    if (!fbBundle?.rtdb) {
+      throw new Error(
+        'Firebase Realtime Database URL is missing. Configure FIREBASE_DATABASE_URL in server env.'
+      );
+    }
+    return fbBundle.rtdb;
+  }
+
   async function handleAddBulkCodes(e: React.FormEvent) {
     e.preventDefault();
     const lines = bulkCodesText
@@ -247,10 +296,11 @@ function AdminConsole() {
       return;
     }
     try {
-      const created = await addBulkCodes(lines);
-      setCodes((prev) => [...created, ...prev]);
+      const rtdb = requireRtdb();
+      const count = await addBulkCodesToRtdb(rtdb, lines);
       setBulkCodesText('');
-      showToast(`Added ${created.length} codes to stock.`);
+      showToast(`Added ${count} codes to Firebase /codes.`);
+      refreshHealth();
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
@@ -258,9 +308,9 @@ function AdminConsole() {
 
   async function handleDeleteCode(codeId: string) {
     try {
-      await removeCode(codeId);
-      setCodes((prev) => prev.filter((c) => c.id !== codeId));
+      await removeCodeFromRtdb(requireRtdb(), codeId);
       showToast('Code deleted.');
+      refreshHealth();
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
@@ -273,7 +323,8 @@ function AdminConsole() {
       return;
     }
     try {
-      const saved = await saveTaskDoc(
+      await saveTaskToRtdb(
+        requireRtdb(),
         {
           title: taskTitle.trim(),
           link: taskLink.trim(),
@@ -284,10 +335,6 @@ function AdminConsole() {
         editingTaskId || undefined,
         editingTaskCreatedAt
       );
-      setTasks((prev) => {
-        const exists = prev.some((t) => t.id === saved.id);
-        return exists ? prev.map((t) => (t.id === saved.id ? saved : t)) : [saved, ...prev];
-      });
       setEditingTaskId(null);
       setEditingTaskCreatedAt(undefined);
       setTaskTitle('');
@@ -295,7 +342,7 @@ function AdminConsole() {
       setTaskButtonText('Open Task');
       setTaskPoints('2');
       setTaskActive(true);
-      showToast('Task saved.');
+      showToast('Task saved to Firebase /tasks.');
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
@@ -313,7 +360,8 @@ function AdminConsole() {
 
   async function handleToggleTaskActive(t: AdminTaskRecord) {
     try {
-      const updated = await saveTaskDoc(
+      await saveTaskToRtdb(
+        requireRtdb(),
         {
           title: t.title,
           link: t.link,
@@ -324,8 +372,7 @@ function AdminConsole() {
         t.id,
         t.created_at
       );
-      setTasks((prev) => prev.map((item) => (item.id === t.id ? updated : item)));
-      showToast(`Task ${updated.is_active ? 'enabled' : 'disabled'}.`);
+      showToast(`Task ${!t.is_active ? 'enabled' : 'disabled'}.`);
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
@@ -333,20 +380,28 @@ function AdminConsole() {
 
   async function handleDeleteTask(taskId: string) {
     try {
-      await removeTask(taskId);
-      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      await removeTaskFromRtdb(requireRtdb(), taskId);
       showToast('Task deleted.');
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
   }
 
-  async function handleSaveConfig(e?: React.FormEvent) {
-    if (e) e.preventDefault();
+  async function handleSaveVpLink(e: React.FormEvent) {
+    e.preventDefault();
     try {
-      const saved = await saveConfigDoc(config);
-      setConfig(saved);
-      showToast('Configuration saved.');
+      await saveVpLinkToRtdb(requireRtdb(), vplink);
+      showToast('Saved to Firebase /config/vplink.');
+    } catch (err) {
+      showToast((err as Error).message, 'err');
+    }
+  }
+
+  async function handleSaveSettings(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await saveBotSettingsToRtdb(requireRtdb(), settings);
+      showToast('Bot configuration saved to Firebase /config.');
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
@@ -358,27 +413,22 @@ function AdminConsole() {
       showToast('Channel ID and Invite Link are required.', 'err');
       return;
     }
-    const nextChannels = [
-      ...config.channels,
-      { id: newChannelId.trim(), link: newChannelLink.trim() },
-    ];
     try {
-      const saved = await saveConfigDoc({ ...config, channels: nextChannels });
-      setConfig(saved);
+      await addChannelToRtdb(requireRtdb(), newChannelId, newChannelLink);
       setNewChannelId('');
       setNewChannelLink('');
-      showToast('Channel added.');
+      showToast('Channel saved to Firebase /config/channels.');
+      refreshHealth();
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
   }
 
-  async function handleRemoveChannel(index: number) {
-    const nextChannels = config.channels.filter((_, i) => i !== index);
+  async function handleRemoveChannel(channelKey: string) {
     try {
-      const saved = await saveConfigDoc({ ...config, channels: nextChannels });
-      setConfig(saved);
-      showToast('Channel removed.');
+      await removeChannelFromRtdb(requireRtdb(), channelKey);
+      showToast('Channel removed from Firebase /config/channels.');
+      refreshHealth();
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
@@ -386,12 +436,10 @@ function AdminConsole() {
 
   async function handleToggleBan(targetUser: AdminUserRecord) {
     try {
-      const updated = await updateUserDoc({
-        ...targetUser,
+      await updateUserInRtdb(requireRtdb(), targetUser.telegram_id, {
         is_banned: !targetUser.is_banned,
       });
-      setUsers((prev) => prev.map((u) => (u.telegram_id === updated.telegram_id ? updated : u)));
-      showToast(updated.is_banned ? 'User banned.' : 'User unbanned.');
+      showToast(!targetUser.is_banned ? 'User banned.' : 'User unbanned.');
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
@@ -400,8 +448,7 @@ function AdminConsole() {
   async function handleAdjustPoints(targetUser: AdminUserRecord, delta: number) {
     const nextPoints = Math.max(0, (targetUser.points || 0) + delta);
     try {
-      const updated = await updateUserDoc({ ...targetUser, points: nextPoints });
-      setUsers((prev) => prev.map((u) => (u.telegram_id === updated.telegram_id ? updated : u)));
+      await updateUserInRtdb(requireRtdb(), targetUser.telegram_id, { points: nextPoints });
       showToast(`Updated ${targetUser.username} to ${nextPoints} points.`);
     } catch (err) {
       showToast((err as Error).message, 'err');
@@ -423,16 +470,27 @@ function AdminConsole() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to generate test token');
       setTestTokenResult({ token: data.token, verifyUrl: data.verifyUrl });
-      showToast('Generated single-use VPLink test token.');
+      showToast('Generated single-use VPLink test token in RTDB.');
     } catch (err) {
       showToast((err as Error).message, 'err');
     }
   }
 
-  if (!authReady) {
+  if (initError) {
     return (
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
-        <div className="text-sm text-slate-400">Loading authentication...</div>
+        <div className="max-w-lg w-full bg-slate-900 border border-red-500/40 rounded-xl p-6 space-y-3">
+          <h1 className="text-lg font-semibold text-red-400">Firebase Configuration Required</h1>
+          <p className="text-sm text-slate-300 leading-relaxed">{initError}</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!fbBundle || !authReady) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
+        <div className="text-sm text-slate-400">Connecting to server configuration...</div>
       </div>
     );
   }
@@ -442,13 +500,17 @@ function AdminConsole() {
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
         <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-xl p-8 space-y-6">
           <div className="space-y-1.5">
-            <h1 className="text-2xl font-bold tracking-tight text-slate-100">
-              VaultDrop Admin
-            </h1>
+            <h1 className="text-2xl font-bold tracking-tight text-slate-100">VaultDrop Admin</h1>
             <p className="text-sm text-slate-400">
-              Sign in with the authorized administrator account ({ADMIN_EMAIL}).
+              Sign in with the authorized administrator account ({fbBundle.adminEmail}).
             </p>
           </div>
+
+          {!fbBundle.firebaseConfigured && (
+            <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300">
+              FIREBASE_DATABASE_URL is not configured yet in server environment variables.
+            </div>
+          )}
 
           {authError && (
             <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-sm text-red-300">
@@ -458,9 +520,7 @@ function AdminConsole() {
 
           <form onSubmit={handleEmailLogin} className="space-y-4">
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">
-                Admin Email
-              </label>
+              <label className="block text-xs font-medium text-slate-300">Admin Email</label>
               <input
                 type="email"
                 required
@@ -472,9 +532,7 @@ function AdminConsole() {
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">
-                Password
-              </label>
+              <label className="block text-xs font-medium text-slate-300">Password</label>
               <input
                 type="password"
                 required
@@ -526,7 +584,6 @@ function AdminConsole() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex">
-      {/* Mobile Sidebar Overlay */}
       {mobileMenuOpen && (
         <div
           className="fixed inset-0 z-40 bg-black/60 lg:hidden"
@@ -534,7 +591,6 @@ function AdminConsole() {
         />
       )}
 
-      {/* Sidebar */}
       <aside
         className={`fixed lg:static inset-y-0 left-0 z-50 w-64 shrink-0 bg-slate-900 border-r border-slate-800 flex flex-col transition-transform duration-200 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
@@ -592,7 +648,7 @@ function AdminConsole() {
             </a>
             <button
               type="button"
-              onClick={logoutAdmin}
+              onClick={() => logoutAdmin(fbBundle.auth)}
               className="py-2 px-3 text-xs font-medium bg-slate-800 hover:bg-red-500/20 hover:text-red-300 text-slate-300 rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -602,7 +658,6 @@ function AdminConsole() {
         </div>
       </aside>
 
-      {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
         <header className="h-16 px-4 lg:px-8 border-b border-slate-800 bg-slate-950 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -617,22 +672,31 @@ function AdminConsole() {
             <div className="flex items-center gap-2 text-sm truncate">
               <span className="text-slate-500">Console</span>
               <span className="text-slate-600">/</span>
-              <span className="font-semibold text-slate-100 truncate">
-                {activeNav?.label}
-              </span>
+              <span className="font-semibold text-slate-100 truncate">{activeNav?.label}</span>
             </div>
           </div>
 
           <button
             type="button"
-            onClick={refreshAll}
-            disabled={loading}
-            className="px-3.5 py-2 text-xs font-medium bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-lg flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+            onClick={refreshHealth}
+            className={`px-3.5 py-2 text-xs font-medium border rounded-lg whitespace-nowrap shrink-0 ${
+              health?.firebase_connected
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                : 'bg-red-500/10 border-red-500/30 text-red-300'
+            }`}
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            Refresh Data
+            {health?.firebase_connected ? 'RTDB Connected' : 'Check RTDB Health'}
           </button>
         </header>
+
+        {!fbBundle.firebaseConfigured && (
+          <div className="px-4 lg:px-8 pt-4">
+            <div className="px-4 py-3 rounded-lg border bg-red-500/10 border-red-500/30 text-sm text-red-300">
+              Firebase Realtime Database URL is missing. Set <code>FIREBASE_DATABASE_URL</code> (or{' '}
+              <code>FIREBASE_CONFIG</code> with <code>databaseURL</code>) in environment variables.
+            </div>
+          </div>
+        )}
 
         {toast && (
           <div className="px-4 lg:px-8 pt-4">
@@ -649,7 +713,6 @@ function AdminConsole() {
         )}
 
         <main className="flex-1 p-4 lg:p-8 max-w-6xl w-full space-y-6">
-          {/* DASHBOARD */}
           {section === 'dashboard' && (
             <div className="space-y-8">
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
@@ -685,7 +748,18 @@ function AdminConsole() {
                 </div>
               </div>
 
-              {/* Anti-Bypass Verification Diagnostic */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-3">
+                <h2 className="text-base font-semibold text-slate-100">
+                  Live Firebase Realtime Database Sync
+                </h2>
+                <div className="text-xs font-mono text-slate-400 space-y-1">
+                  <div>Database URL: {fbBundle.databaseURL || 'Not configured'}</div>
+                  <div>
+                    Server /api/health: {health ? JSON.stringify(health) : 'Loading...'}
+                  </div>
+                </div>
+              </div>
+
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="space-y-1">
@@ -693,8 +767,9 @@ function AdminConsole() {
                       VPLink Anti-Bypass Verification Endpoint
                     </h2>
                     <p className="text-sm text-slate-400">
-                      Generates a single-use token bound to a Telegram ID and tests the Express{' '}
-                      <code className="text-slate-200">/verify.html</code> verification flow.
+                      Generates a single-use token in Firebase RTDB{' '}
+                      <code className="text-slate-200">/vplink_tokens</code> and tests{' '}
+                      <code className="text-slate-200">/verify.html</code>.
                     </p>
                   </div>
                   <button
@@ -726,60 +801,9 @@ function AdminConsole() {
                   </div>
                 )}
               </div>
-
-              {/* Quick Summary Table of Recent Redemptions */}
-              <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
-                <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
-                  <h2 className="text-base font-semibold text-slate-100">
-                    Recent Code Redemptions
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setSection('codes')}
-                    className="text-xs font-medium text-emerald-400 hover:text-emerald-300"
-                  >
-                    Manage Inventory
-                  </button>
-                </div>
-
-                {codes.filter((c) => c.status === 'used').length === 0 ? (
-                  <div className="p-8 text-center space-y-2">
-                    <p className="text-sm text-slate-400">No codes have been redeemed yet.</p>
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-sm">
-                      <thead className="bg-slate-950/60 text-xs text-slate-400 border-b border-slate-800">
-                        <tr>
-                          <th className="px-6 py-3 font-medium">Code</th>
-                          <th className="px-6 py-3 font-medium">Used By</th>
-                          <th className="px-6 py-3 font-medium text-right">Redeemed At</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800">
-                        {codes
-                          .filter((c) => c.status === 'used')
-                          .slice(0, 8)
-                          .map((c) => (
-                            <tr key={c.id} className="hover:bg-slate-800/30">
-                              <td className="px-6 py-3 font-mono text-slate-200">{c.code}</td>
-                              <td className="px-6 py-3 font-mono text-slate-400">
-                                {c.used_by || '-'}
-                              </td>
-                              <td className="px-6 py-3 font-mono text-slate-400 text-right tabular-nums">
-                                {formatTimestamp(c.used_at)}
-                              </td>
-                            </tr>
-                          ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
             </div>
           )}
 
-          {/* MANAGE CODES */}
           {section === 'codes' && (
             <div className="space-y-6">
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
@@ -789,7 +813,7 @@ function AdminConsole() {
                       Add Bulk Redeem Codes
                     </h2>
                     <p className="text-sm text-slate-400">
-                      Paste one code per line. Each code is stored as unused stock.
+                      Writes directly to Firebase RTDB <code className="text-slate-200">/codes</code>.
                     </p>
                   </div>
                   <div className="text-sm font-mono font-semibold text-emerald-400 tabular-nums whitespace-nowrap">
@@ -802,7 +826,7 @@ function AdminConsole() {
                     rows={5}
                     value={bulkCodesText}
                     onChange={(e) => setBulkCodesText(e.target.value)}
-                    placeholder={'GIFT-2026-ALPHA\nGIFT-2026-BRAVO\nGIFT-2026-CHARLIE'}
+                    placeholder={'GIFT-2026-ALPHA\nGIFT-2026-BRAVO'}
                     className="w-full px-3.5 py-3 text-sm font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
                   <button
@@ -895,7 +919,6 @@ function AdminConsole() {
             </div>
           )}
 
-          {/* ONE-TIME TASKS */}
           {section === 'tasks' && (
             <div className="space-y-6">
               <form
@@ -1002,7 +1025,7 @@ function AdminConsole() {
                 </div>
                 {tasks.length === 0 ? (
                   <div className="p-8 text-center text-sm text-slate-400">
-                    No one-time tasks created yet. Add one above.
+                    No one-time tasks created yet.
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-800">
@@ -1059,18 +1082,16 @@ function AdminConsole() {
             </div>
           )}
 
-          {/* VPLINK SETTINGS */}
           {section === 'vplink' && (
             <form
-              onSubmit={handleSaveConfig}
+              onSubmit={handleSaveVpLink}
               className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5 max-w-2xl"
             >
               <div className="space-y-1">
                 <h2 className="text-base font-semibold text-slate-100">VPLink Configuration</h2>
                 <p className="text-sm text-slate-400">
-                  Every click generates a unique single-use token routed through{' '}
-                  <code className="text-slate-200">/verify.html?token=...</code> with 15s minimum
-                  dwell time and max 3 completions/IP/day.
+                  Saves directly to <code className="text-slate-200">/config/vplink</code> in
+                  Firebase Realtime Database.
                 </p>
               </div>
 
@@ -1081,8 +1102,8 @@ function AdminConsole() {
                   </label>
                   <input
                     type="password"
-                    value={config.vplink_api_key}
-                    onChange={(e) => setConfig({ ...config, vplink_api_key: e.target.value })}
+                    value={vplink.api_key}
+                    onChange={(e) => setVplink({ ...vplink, api_key: e.target.value })}
                     placeholder="Enter VPLink API token"
                     className="w-full px-3.5 py-2 text-sm font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
@@ -1095,8 +1116,8 @@ function AdminConsole() {
                   <input
                     type="url"
                     required
-                    value={config.vplink_base_url}
-                    onChange={(e) => setConfig({ ...config, vplink_base_url: e.target.value })}
+                    value={vplink.base_url}
+                    onChange={(e) => setVplink({ ...vplink, base_url: e.target.value })}
                     placeholder="https://vplink.in/api"
                     className="w-full px-3.5 py-2 text-sm font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
@@ -1111,9 +1132,9 @@ function AdminConsole() {
                       type="number"
                       min={0}
                       required
-                      value={config.vplink_points}
+                      value={vplink.points}
                       onChange={(e) =>
-                        setConfig({ ...config, vplink_points: Number(e.target.value) || 0 })
+                        setVplink({ ...vplink, points: Number(e.target.value) || 0 })
                       }
                       className="w-full px-3.5 py-2 text-sm font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
                     />
@@ -1126,11 +1147,11 @@ function AdminConsole() {
                       type="number"
                       min={0}
                       required
-                      value={Math.round(config.vplink_cooldown_seconds / 3600)}
+                      value={Math.round(vplink.cooldown_seconds / 3600)}
                       onChange={(e) =>
-                        setConfig({
-                          ...config,
-                          vplink_cooldown_seconds: Math.max(0, Number(e.target.value) || 0) * 3600,
+                        setVplink({
+                          ...vplink,
+                          cooldown_seconds: Math.max(0, Number(e.target.value) || 0) * 3600,
                         })
                       }
                       className="w-full px-3.5 py-2 text-sm font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
@@ -1148,7 +1169,6 @@ function AdminConsole() {
             </form>
           )}
 
-          {/* FORCE JOIN CHANNELS */}
           {section === 'channels' && (
             <div className="space-y-6 max-w-2xl">
               <form
@@ -1160,8 +1180,8 @@ function AdminConsole() {
                     Add Force Join Channel
                   </h2>
                   <p className="text-sm text-slate-400">
-                    Bot must be an Administrator in each channel to check membership via
-                    getChatMember.
+                    Writes directly to <code className="text-slate-200">/config/channels</code>.
+                    Bot must be Administrator in each channel.
                   </p>
                 </div>
 
@@ -1206,27 +1226,24 @@ function AdminConsole() {
               <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
                 <div className="px-6 py-4 border-b border-slate-800">
                   <h3 className="text-base font-semibold text-slate-100">
-                    Required Channels ({config.channels.length})
+                    Required Channels ({channels.length})
                   </h3>
                 </div>
-                {config.channels.length === 0 ? (
+                {channels.length === 0 ? (
                   <div className="p-8 text-center text-sm text-slate-400">
-                    No force-join channels configured. Users will verify immediately.
+                    No channels configured in Firebase /config/channels.
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-800">
-                    {config.channels.map((ch, idx) => (
-                      <div
-                        key={`${ch.id}-${idx}`}
-                        className="p-5 flex items-center justify-between gap-4"
-                      >
+                    {channels.map((ch) => (
+                      <div key={ch.key} className="p-5 flex items-center justify-between gap-4">
                         <div className="space-y-1 min-w-0">
                           <div className="font-mono text-sm text-slate-100">{ch.id}</div>
-                          <div className="text-xs text-slate-400 truncate">{ch.link}</div>
+                          <div className="text-xs text-slate-400 truncate">{ch.invite_link}</div>
                         </div>
                         <button
                           type="button"
-                          onClick={() => handleRemoveChannel(idx)}
+                          onClick={() => handleRemoveChannel(ch.key)}
                           className="p-2 text-slate-400 hover:text-red-400 transition-colors"
                           aria-label="Remove channel"
                         >
@@ -1240,7 +1257,6 @@ function AdminConsole() {
             </div>
           )}
 
-          {/* MANAGE USERS */}
           {section === 'users' && (
             <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
               <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -1258,7 +1274,7 @@ function AdminConsole() {
 
               {filteredUsers.length === 0 ? (
                 <div className="p-8 text-center text-sm text-slate-400">
-                  No bot users recorded yet. Users appear here after running /start in Telegram.
+                  No bot users recorded yet.
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -1359,19 +1375,16 @@ function AdminConsole() {
             </div>
           )}
 
-          {/* BOT CONFIG */}
           {section === 'config' && (
             <form
-              onSubmit={handleSaveConfig}
+              onSubmit={handleSaveSettings}
               className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-5 max-w-2xl"
             >
               <div className="space-y-1">
-                <h2 className="text-base font-semibold text-slate-100">
-                  Redeem & Bot Settings
-                </h2>
+                <h2 className="text-base font-semibold text-slate-100">Redeem & Bot Settings</h2>
                 <p className="text-sm text-slate-400">
-                  Configure redemption costs, cooldown windows, destination website URL, and
-                  welcome copy.
+                  Updates <code className="text-slate-200">/config</code> fields in Firebase RTDB
+                  without overwriting channels or VPLink settings.
                 </p>
               </div>
 
@@ -1384,9 +1397,9 @@ function AdminConsole() {
                     type="number"
                     min={1}
                     required
-                    value={config.redeem_cost}
+                    value={settings.redeem_cost}
                     onChange={(e) =>
-                      setConfig({ ...config, redeem_cost: Number(e.target.value) || 1 })
+                      setSettings({ ...settings, redeem_cost: Number(e.target.value) || 1 })
                     }
                     className="w-full px-3.5 py-2 text-sm font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
@@ -1399,10 +1412,10 @@ function AdminConsole() {
                     type="number"
                     min={0}
                     required
-                    value={Math.round(config.redeem_cooldown_seconds / 60)}
+                    value={Math.round(settings.redeem_cooldown_seconds / 60)}
                     onChange={(e) =>
-                      setConfig({
-                        ...config,
+                      setSettings({
+                        ...settings,
                         redeem_cooldown_seconds: Math.max(0, Number(e.target.value) || 0) * 60,
                       })
                     }
@@ -1417,8 +1430,8 @@ function AdminConsole() {
                 </label>
                 <input
                   type="url"
-                  value={config.website_link}
-                  onChange={(e) => setConfig({ ...config, website_link: e.target.value })}
+                  value={settings.website_link}
+                  onChange={(e) => setSettings({ ...settings, website_link: e.target.value })}
                   placeholder="https://yourwebsite.com/redeem"
                   className="w-full px-3.5 py-2 text-sm font-mono bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
                 />
@@ -1430,8 +1443,8 @@ function AdminConsole() {
                 </label>
                 <textarea
                   rows={4}
-                  value={config.welcome_message}
-                  onChange={(e) => setConfig({ ...config, welcome_message: e.target.value })}
+                  value={settings.welcome_message}
+                  onChange={(e) => setSettings({ ...settings, welcome_message: e.target.value })}
                   className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-emerald-500"
                 />
               </div>

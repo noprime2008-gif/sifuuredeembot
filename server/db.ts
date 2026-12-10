@@ -5,19 +5,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export interface ChannelConfig {
+  key: string;
   id: string;
-  link: string;
+  invite_link: string;
+}
+
+export interface VpLinkConfig {
+  api_key: string;
+  base_url: string;
+  points: number;
+  cooldown_seconds: number;
 }
 
 export interface BotConfig {
   redeem_cost: number;
   redeem_cooldown_seconds: number;
-  vplink_points: number;
-  vplink_cooldown_seconds: number;
-  vplink_api_key: string;
-  vplink_base_url: string;
   website_link: string;
   welcome_message: string;
+  vplink: VpLinkConfig;
   channels: ChannelConfig[];
   updated_at?: number;
 }
@@ -64,77 +69,151 @@ export interface VpLinkToken {
   ip: string | null;
 }
 
-export interface RedeemHistoryItem {
-  id: string;
-  user_id: string;
-  code: string;
-  points_used: number;
-  timestamp: number;
-}
-
-export const DEFAULT_CONFIG: BotConfig = {
-  redeem_cost: 4,
-  redeem_cooldown_seconds: 3600,
-  vplink_points: 4,
-  vplink_cooldown_seconds: 86400,
-  vplink_api_key: process.env.VPLINK_API_KEY || '',
-  vplink_base_url: 'https://vplink.in/api',
-  website_link: process.env.APP_URL || 'https://example.com',
-  welcome_message:
-    'Welcome to VaultDrop! Complete simple tasks, refer friends, and redeem exclusive reward codes.',
-  channels: [
-    { id: '@channel_one', link: 'https://t.me/channel_one' },
-    { id: '@channel_two', link: 'https://t.me/channel_two' },
-  ],
+export const DEFAULT_VPLINK: VpLinkConfig = {
+  api_key: process.env.VPLINK_API_KEY || '',
+  base_url: 'https://vplink.in/api',
+  points: 4,
+  cooldown_seconds: 86400,
 };
 
-function loadFirebaseAppletConfig(): Record<string, string> {
+export const DEFAULT_BOT_SETTINGS = {
+  redeem_cost: 4,
+  redeem_cooldown_seconds: 3600,
+  website_link: process.env.APP_URL || '',
+  welcome_message:
+    'Welcome! Complete tasks, invite friends, and redeem reward codes.',
+};
+
+function extractFirebaseConfigString(rawInput: string): Record<string, string> {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return {};
+
+  // 1. Try strict JSON first
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      return parsed as Record<string, string>;
+    }
+  } catch {
+    // Fall through to JS object snippet extraction
+  }
+
+  // 2. Extract object literal from pasted JS snippet (e.g. `const firebaseConfig = { ... };`)
+  const objMatch =
+    trimmed.match(/\{[^{}]*(?:apiKey|databaseURL|projectId)[^{}]*\}/) ||
+    trimmed.match(/\{[^{}]*\}/);
+  if (objMatch) {
+    const normalized = objMatch[0]
+      .replace(/\/\/.*$/gm, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, '"$1"')
+      .replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":')
+      .replace(/,\s*([}\]])/g, '$1');
+    try {
+      const parsed = JSON.parse(normalized);
+      if (parsed && typeof parsed === 'object') {
+        return parsed as Record<string, string>;
+      }
+    } catch {
+      // Fall through to key-by-key extraction
+    }
+  }
+
+  // 3. Key-by-key safe fallback for partial/non-standard snippets
+  const keys = [
+    'apiKey',
+    'authDomain',
+    'databaseURL',
+    'projectId',
+    'storageBucket',
+    'messagingSenderId',
+    'appId',
+    'measurementId',
+  ];
+  const result: Record<string, string> = {};
+  for (const key of keys) {
+    const m = trimmed.match(new RegExp(`["']?${key}["']?\\s*:\\s*["']([^"']+)["']`));
+    if (m && m[1]) {
+      result[key] = m[1].trim();
+    }
+  }
+  return result;
+}
+
+export function parseEnvFirebaseConfig(): Record<string, string> {
+  let envCfg: Record<string, string> = {};
+  if (process.env.FIREBASE_CONFIG) {
+    envCfg = extractFirebaseConfigString(process.env.FIREBASE_CONFIG);
+    if (!Object.keys(envCfg).length) {
+      console.warn('[Firebase] FIREBASE_CONFIG env was set but no Firebase keys could be parsed.');
+    }
+  }
+
+  let fileCfg: Record<string, string> = {};
   const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
   if (fs.existsSync(cfgPath)) {
     try {
-      return JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      fileCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
     } catch {
-      return {};
+      fileCfg = {};
     }
   }
-  return {};
+
+  const merged = { ...fileCfg, ...envCfg };
+  const databaseURL =
+    process.env.FIREBASE_DATABASE_URL ||
+    process.env.FIREBASE_DATABASE ||
+    merged.databaseURL ||
+    '';
+
+  if (databaseURL) {
+    merged.databaseURL = databaseURL;
+  }
+  return merged;
 }
 
-class FirebaseBackendStore {
-  private rtdb: Database | null = null;
-  private mode: 'rtdb' | 'memory' = 'memory';
+function normalizeChannels(rawChannels: unknown): ChannelConfig[] {
+  if (!rawChannels) return [];
+  if (Array.isArray(rawChannels)) {
+    return rawChannels
+      .filter((ch) => ch && (ch.id || ch.invite_link || ch.link))
+      .map((ch, idx) => ({
+        key: String(ch.key || ch.id || idx),
+        id: String(ch.id || '').trim(),
+        invite_link: String(ch.invite_link || ch.link || '').trim(),
+      }));
+  }
+  if (typeof rawChannels === 'object') {
+    return Object.entries(rawChannels as Record<string, Record<string, unknown>>)
+      .filter(([, val]) => val && (val.id || val.invite_link || val.link))
+      .map(([key, val]) => ({
+        key,
+        id: String(val.id || key).trim(),
+        invite_link: String(val.invite_link || val.link || '').trim(),
+      }));
+  }
+  return [];
+}
 
-  // Runtime fallback store used only when FIREBASE_DATABASE_URL is not yet configured
-  private memUsers = new Map<string, BotUser>();
-  private memCodes = new Map<string, RedeemCode>();
-  private memTasks = new Map<string, BotTask>();
-  private memTokens = new Map<string, VpLinkToken>();
-  private memHistory: RedeemHistoryItem[] = [];
-  private memConfig: BotConfig = { ...DEFAULT_CONFIG };
+class FirebaseRealtimeStore {
+  private rtdb: Database | null = null;
+  private initError: string | null = null;
 
   constructor() {
     this.init();
   }
 
   private init() {
-    const appletCfg = loadFirebaseAppletConfig();
-    let parsedEnvConfig: Record<string, string> = {};
-    if (process.env.FIREBASE_CONFIG) {
-      try {
-        parsedEnvConfig = JSON.parse(process.env.FIREBASE_CONFIG);
-      } catch {
-        // Ignore malformed optional FIREBASE_CONFIG string
-      }
+    const cfg = parseEnvFirebaseConfig();
+    const databaseURL = cfg.databaseURL || '';
+    const projectId = cfg.projectId || process.env.GOOGLE_CLOUD_PROJECT || '';
+
+    if (!databaseURL) {
+      this.initError =
+        'FIREBASE_DATABASE_URL is not configured. Set FIREBASE_DATABASE_URL or FIREBASE_CONFIG.databaseURL.';
+      console.error('[RTDB]', this.initError);
+      return;
     }
-
-    const databaseURL =
-      process.env.FIREBASE_DATABASE_URL ||
-      parsedEnvConfig.databaseURL ||
-      appletCfg.databaseURL ||
-      '';
-
-    const projectId =
-      parsedEnvConfig.projectId || appletCfg.projectId || process.env.GOOGLE_CLOUD_PROJECT || '';
 
     try {
       const app = getApps().length
@@ -142,28 +221,75 @@ class FirebaseBackendStore {
         : process.env.FIREBASE_SERVICE_ACCOUNT
           ? initializeApp({
               credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)),
-              ...(databaseURL ? { databaseURL } : {}),
+              databaseURL,
               ...(projectId ? { projectId } : {}),
             })
-          : databaseURL || projectId
-            ? initializeApp({
-                ...(databaseURL ? { databaseURL } : {}),
-                ...(projectId ? { projectId } : {}),
-              })
-            : null;
+          : initializeApp({
+              databaseURL,
+              ...(projectId ? { projectId } : {}),
+            });
 
-      if (databaseURL && app) {
-        this.rtdb = getDatabase(app);
-        this.mode = 'rtdb';
-      }
+      this.rtdb = getDatabase(app);
+      this.initError = null;
+      console.log(`[RTDB] Connected to ${databaseURL}`);
     } catch (err) {
-      console.warn('[DB] Falling back to runtime memory store:', (err as Error).message);
-      this.mode = 'memory';
+      this.initError = (err as Error).message;
+      console.error('[RTDB] Initialization failed:', this.initError);
+      this.rtdb = null;
     }
   }
 
-  getMode(): 'rtdb' | 'memory' {
-    return this.mode;
+  private requireDb(): Database {
+    if (!this.rtdb) {
+      throw new Error(this.initError || 'Firebase Realtime Database is not connected.');
+    }
+    return this.rtdb;
+  }
+
+  isConfigured(): boolean {
+    return Boolean(this.rtdb);
+  }
+
+  getInitError(): string | null {
+    return this.initError;
+  }
+
+  async checkHealth(): Promise<{
+    firebase_connected: boolean;
+    channels_count: number;
+    codes_count: number;
+    error?: string;
+  }> {
+    if (!this.rtdb) {
+      return {
+        firebase_connected: false,
+        channels_count: 0,
+        codes_count: 0,
+        error: this.initError || 'FIREBASE_DATABASE_URL not set',
+      };
+    }
+
+    try {
+      const [channelsSnap, codesSnap] = await Promise.all([
+        this.rtdb.ref('config/channels').once('value'),
+        this.rtdb.ref('codes').once('value'),
+      ]);
+      const channels = normalizeChannels(channelsSnap.val());
+      const codesObj = codesSnap.val() || {};
+      const codesCount = typeof codesObj === 'object' ? Object.keys(codesObj).length : 0;
+      return {
+        firebase_connected: true,
+        channels_count: channels.length,
+        codes_count: codesCount,
+      };
+    } catch (err) {
+      return {
+        firebase_connected: false,
+        channels_count: 0,
+        codes_count: 0,
+        error: (err as Error).message,
+      };
+    }
   }
 
   async verifyAdminToken(idToken: string): Promise<{ uid: string; email: string } | null> {
@@ -171,11 +297,7 @@ class FirebaseBackendStore {
       if (!getApps().length) return null;
       const decoded = await getAuth(getApp()).verifyIdToken(idToken);
       const allowedEmail = (process.env.ADMIN_EMAIL || 'noprime2008@gmail.com').toLowerCase();
-      if (
-        decoded.email &&
-        decoded.email.toLowerCase() === allowedEmail &&
-        decoded.email_verified !== false
-      ) {
+      if (decoded.email && decoded.email.toLowerCase() === allowedEmail) {
         return { uid: decoded.uid, email: decoded.email };
       }
       return null;
@@ -184,276 +306,215 @@ class FirebaseBackendStore {
     }
   }
 
-  async getConfig(): Promise<BotConfig> {
-    if (this.rtdb) {
-      const snap = await this.rtdb.ref('config').once('value');
-      const val = snap.val();
-      if (!val) {
-        await this.rtdb.ref('config').set(DEFAULT_CONFIG);
-        return { ...DEFAULT_CONFIG };
-      }
-      return {
-        ...DEFAULT_CONFIG,
-        ...val,
-        channels: Array.isArray(val.channels) ? val.channels : [],
-      };
-    }
-    return { ...this.memConfig };
+  async getChannels(): Promise<ChannelConfig[]> {
+    const db = this.requireDb();
+    const snap = await db.ref('config/channels').once('value');
+    return normalizeChannels(snap.val());
   }
 
-  async saveConfig(next: Partial<BotConfig>): Promise<BotConfig> {
-    const current = await this.getConfig();
-    const merged: BotConfig = {
-      ...current,
-      ...next,
-      updated_at: Date.now(),
+  async getVpLinkConfig(): Promise<VpLinkConfig> {
+    const db = this.requireDb();
+    const [vpSnap, cfgSnap] = await Promise.all([
+      db.ref('config/vplink').once('value'),
+      db.ref('config').once('value'),
+    ]);
+    const vpVal = vpSnap.val() || {};
+    const cfgVal = cfgSnap.val() || {};
+    return {
+      api_key: String(
+        vpVal.api_key ?? vpVal.vplink_api_key ?? cfgVal.vplink_api_key ?? DEFAULT_VPLINK.api_key
+      ),
+      base_url: String(
+        vpVal.base_url ?? vpVal.vplink_base_url ?? cfgVal.vplink_base_url ?? DEFAULT_VPLINK.base_url
+      ),
+      points: Number(
+        vpVal.points ?? vpVal.vplink_points ?? cfgVal.vplink_points ?? DEFAULT_VPLINK.points
+      ),
+      cooldown_seconds: Number(
+        vpVal.cooldown_seconds ??
+          vpVal.vplink_cooldown_seconds ??
+          cfgVal.vplink_cooldown_seconds ??
+          DEFAULT_VPLINK.cooldown_seconds
+      ),
     };
-    if (this.rtdb) {
-      await this.rtdb.ref('config').set(merged);
-    } else {
-      this.memConfig = merged;
-    }
-    return merged;
+  }
+
+  async getConfig(): Promise<BotConfig> {
+    const db = this.requireDb();
+    const snap = await db.ref('config').once('value');
+    const val = snap.val() || {};
+    const channels = normalizeChannels(val.channels);
+    const vp = val.vplink || {};
+
+    return {
+      redeem_cost: Number(val.redeem_cost ?? DEFAULT_BOT_SETTINGS.redeem_cost),
+      redeem_cooldown_seconds: Number(
+        val.redeem_cooldown_seconds ?? DEFAULT_BOT_SETTINGS.redeem_cooldown_seconds
+      ),
+      website_link: String(val.website_link ?? DEFAULT_BOT_SETTINGS.website_link),
+      welcome_message: String(val.welcome_message ?? DEFAULT_BOT_SETTINGS.welcome_message),
+      vplink: {
+        api_key: String(
+          vp.api_key ?? vp.vplink_api_key ?? val.vplink_api_key ?? DEFAULT_VPLINK.api_key
+        ),
+        base_url: String(
+          vp.base_url ?? vp.vplink_base_url ?? val.vplink_base_url ?? DEFAULT_VPLINK.base_url
+        ),
+        points: Number(
+          vp.points ?? vp.vplink_points ?? val.vplink_points ?? DEFAULT_VPLINK.points
+        ),
+        cooldown_seconds: Number(
+          vp.cooldown_seconds ??
+            vp.vplink_cooldown_seconds ??
+            val.vplink_cooldown_seconds ??
+            DEFAULT_VPLINK.cooldown_seconds
+        ),
+      },
+      channels,
+      updated_at: val.updated_at,
+    };
   }
 
   async getUser(telegramId: string): Promise<BotUser | null> {
-    if (this.rtdb) {
-      const snap = await this.rtdb.ref(`users/${telegramId}`).once('value');
-      const val = snap.val();
-      if (!val) return null;
-      return {
-        ...val,
-        telegram_id: telegramId,
-        completed_tasks: Array.isArray(val.completed_tasks) ? val.completed_tasks : [],
-      };
-    }
-    return this.memUsers.get(telegramId) || null;
+    const db = this.requireDb();
+    const snap = await db.ref(`users/${telegramId}`).once('value');
+    const val = snap.val();
+    if (!val) return null;
+    return {
+      ...val,
+      telegram_id: telegramId,
+      completed_tasks: Array.isArray(val.completed_tasks) ? val.completed_tasks : [],
+    };
   }
 
   async upsertUser(user: BotUser): Promise<BotUser> {
-    if (this.rtdb) {
-      await this.rtdb.ref(`users/${user.telegram_id}`).set(user);
-      return user;
-    }
-    this.memUsers.set(user.telegram_id, user);
+    const db = this.requireDb();
+    await db.ref(`users/${user.telegram_id}`).set(user);
     return user;
   }
 
   async updateUser(telegramId: string, patch: Partial<BotUser>): Promise<BotUser | null> {
+    const db = this.requireDb();
     const existing = await this.getUser(telegramId);
     if (!existing) return null;
-    const updated: BotUser = { ...existing, ...patch };
-    if (this.rtdb) {
-      await this.rtdb.ref(`users/${telegramId}`).update(patch);
-    } else {
-      this.memUsers.set(telegramId, updated);
-    }
-    return updated;
-  }
-
-  async listUsers(): Promise<BotUser[]> {
-    if (this.rtdb) {
-      const snap = await this.rtdb.ref('users').once('value');
-      const val = snap.val() || {};
-      return Object.entries(val).map(([id, data]) => ({
-        ...(data as BotUser),
-        telegram_id: id,
-        completed_tasks: Array.isArray((data as BotUser).completed_tasks)
-          ? (data as BotUser).completed_tasks
-          : [],
-      }));
-    }
-    return Array.from(this.memUsers.values());
+    await db.ref(`users/${telegramId}`).update(patch);
+    return { ...existing, ...patch };
   }
 
   async listTasks(): Promise<BotTask[]> {
-    if (this.rtdb) {
-      const snap = await this.rtdb.ref('tasks').once('value');
-      const val = snap.val() || {};
-      return Object.entries(val).map(([id, data]) => ({ ...(data as Omit<BotTask, 'id'>), id }));
-    }
-    return Array.from(this.memTasks.values());
+    const db = this.requireDb();
+    const snap = await db.ref('tasks').once('value');
+    const val = snap.val() || {};
+    return Object.entries(val).map(([id, data]) => ({
+      ...(data as Omit<BotTask, 'id'>),
+      id,
+    }));
   }
 
   async getTask(taskId: string): Promise<BotTask | null> {
-    if (this.rtdb) {
-      const snap = await this.rtdb.ref(`tasks/${taskId}`).once('value');
-      const val = snap.val();
-      return val ? { ...val, id: taskId } : null;
-    }
-    return this.memTasks.get(taskId) || null;
-  }
-
-  async saveTask(task: Omit<BotTask, 'id'>, id?: string): Promise<BotTask> {
-    if (this.rtdb) {
-      const ref = id ? this.rtdb.ref(`tasks/${id}`) : this.rtdb.ref('tasks').push();
-      const taskId = ref.key as string;
-      await ref.set(task);
-      return { ...task, id: taskId };
-    }
-    const taskId = id || `task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const record: BotTask = { ...task, id: taskId };
-    this.memTasks.set(taskId, record);
-    return record;
+    const db = this.requireDb();
+    const snap = await db.ref(`tasks/${taskId}`).once('value');
+    const val = snap.val();
+    return val ? { ...val, id: taskId } : null;
   }
 
   async listCodes(): Promise<RedeemCode[]> {
-    if (this.rtdb) {
-      const snap = await this.rtdb.ref('codes').once('value');
-      const val = snap.val() || {};
-      return Object.entries(val).map(([id, data]) => ({ ...(data as Omit<RedeemCode, 'id'>), id }));
-    }
-    return Array.from(this.memCodes.values());
-  }
-
-  async addCodes(codes: string[]): Promise<RedeemCode[]> {
-    const created: RedeemCode[] = [];
-    const now = Date.now();
-    for (const raw of codes) {
-      const clean = raw.trim();
-      if (!clean) continue;
-      const item: Omit<RedeemCode, 'id'> = {
-        code: clean,
-        status: 'unused',
-        used_by: null,
-        used_at: null,
-        created_at: now,
-      };
-      if (this.rtdb) {
-        const ref = this.rtdb.ref('codes').push();
-        await ref.set(item);
-        created.push({ ...item, id: ref.key as string });
-      } else {
-        const id = `code_${now}_${Math.random().toString(36).slice(2, 7)}`;
-        const full = { ...item, id };
-        this.memCodes.set(id, full);
-        created.push(full);
-      }
-    }
-    return created;
+    const db = this.requireDb();
+    const snap = await db.ref('codes').once('value');
+    const val = snap.val() || {};
+    return Object.entries(val).map(([id, data]) => ({
+      ...(data as Omit<RedeemCode, 'id'>),
+      id,
+    }));
   }
 
   async claimNextUnusedCode(userId: string, pointsUsed: number): Promise<RedeemCode | null> {
+    const db = this.requireDb();
     const codes = await this.listCodes();
-    const target = codes.find((c) => c.status === 'unused');
-    if (!target) return null;
-
+    const unusedCodes = codes.filter((c) => c.status === 'unused');
     const now = Date.now();
-    if (this.rtdb) {
-      // Atomic transaction to prevent race conditions when two users redeem simultaneously
-      const txResult = await this.rtdb.ref(`codes/${target.id}`).transaction((current: RedeemCode | null) => {
-        if (!current || current.status !== 'unused') {
-          return undefined;
-        }
-        return {
-          ...current,
-          status: 'used',
-          used_by: userId,
-          used_at: now,
-        };
-      });
-      if (!txResult.committed) {
-        return null;
+
+    for (const target of unusedCodes) {
+      const txResult = await db
+        .ref(`codes/${target.id}`)
+        .transaction((current: RedeemCode | null) => {
+          if (!current || current.status !== 'unused') {
+            return undefined;
+          }
+          return {
+            ...current,
+            status: 'used',
+            used_by: userId,
+            used_at: now,
+          };
+        });
+
+      if (txResult.committed) {
+        const histRef = db.ref(`redeem_history/${userId}`).push();
+        await histRef.set({
+          code: target.code,
+          points_used: pointsUsed,
+          timestamp: now,
+        });
+        return { ...target, status: 'used', used_by: userId, used_at: now };
       }
-      const histRef = this.rtdb.ref(`redeem_history/${userId}`).push();
-      await histRef.set({
-        code: target.code,
-        points_used: pointsUsed,
-        timestamp: now,
-      });
-      return { ...target, status: 'used', used_by: userId, used_at: now };
     }
 
-    const updated: RedeemCode = {
-      ...target,
-      status: 'used',
-      used_by: userId,
-      used_at: now,
-    };
-    this.memCodes.set(target.id, updated);
-    this.memHistory.push({
-      id: `hist_${now}_${Math.random().toString(36).slice(2, 6)}`,
-      user_id: userId,
-      code: target.code,
-      points_used: pointsUsed,
-      timestamp: now,
-    });
-    return updated;
+    return null;
   }
 
   async createVpLinkToken(tokenRecord: VpLinkToken): Promise<VpLinkToken> {
-    if (this.rtdb) {
-      await this.rtdb.ref(`vplink_tokens/${tokenRecord.token}`).set(tokenRecord);
-      return tokenRecord;
-    }
-    this.memTokens.set(tokenRecord.token, tokenRecord);
+    const db = this.requireDb();
+    await db.ref(`vplink_tokens/${tokenRecord.token}`).set(tokenRecord);
     return tokenRecord;
   }
 
   async getVpLinkToken(token: string): Promise<VpLinkToken | null> {
-    if (this.rtdb) {
-      const snap = await this.rtdb.ref(`vplink_tokens/${token}`).once('value');
-      return snap.val() || null;
-    }
-    return this.memTokens.get(token) || null;
+    const db = this.requireDb();
+    const snap = await db.ref(`vplink_tokens/${token}`).once('value');
+    return snap.val() || null;
   }
 
   async updateVpLinkToken(token: string, patch: Partial<VpLinkToken>): Promise<VpLinkToken | null> {
+    const db = this.requireDb();
     const existing = await this.getVpLinkToken(token);
     if (!existing) return null;
-    const updated = { ...existing, ...patch };
-    if (this.rtdb) {
-      await this.rtdb.ref(`vplink_tokens/${token}`).update(patch);
-    } else {
-      this.memTokens.set(token, updated);
-    }
-    return updated;
+    await db.ref(`vplink_tokens/${token}`).update(patch);
+    return { ...existing, ...patch };
   }
 
   async getLatestVpLinkTokenForUser(userId: string): Promise<VpLinkToken | null> {
-    if (this.rtdb) {
-      const snap = await this.rtdb
-        .ref('vplink_tokens')
-        .orderByChild('user_id')
-        .equalTo(userId)
-        .once('value');
-      const val = snap.val() || {};
-      const list = Object.values(val) as VpLinkToken[];
-      if (!list.length) return null;
-      return list.sort((a, b) => b.created_at - a.created_at)[0];
-    }
-    const list = Array.from(this.memTokens.values()).filter((t) => t.user_id === userId);
+    const db = this.requireDb();
+    const snap = await db
+      .ref('vplink_tokens')
+      .orderByChild('user_id')
+      .equalTo(userId)
+      .once('value');
+    const val = snap.val() || {};
+    const list = Object.values(val) as VpLinkToken[];
     if (!list.length) return null;
     return list.sort((a, b) => b.created_at - a.created_at)[0];
   }
 
   async countCompletedTokensByIpToday(ip: string): Promise<number> {
+    const db = this.requireDb();
     const startOfUtcDay = new Date();
     startOfUtcDay.setUTCHours(0, 0, 0, 0);
     const dayStartMs = startOfUtcDay.getTime();
 
-    if (this.rtdb) {
-      const snap = await this.rtdb
-        .ref('vplink_tokens')
-        .orderByChild('ip')
-        .equalTo(ip)
-        .once('value');
-      const val = snap.val() || {};
-      const list = Object.values(val) as VpLinkToken[];
-      return list.filter(
-        (t) =>
-          (t.status === 'completed' || t.status === 'used') &&
-          (t.completed_at || t.created_at) >= dayStartMs
-      ).length;
-    }
-
-    return Array.from(this.memTokens.values()).filter(
+    const snap = await db
+      .ref('vplink_tokens')
+      .orderByChild('ip')
+      .equalTo(ip)
+      .once('value');
+    const val = snap.val() || {};
+    const list = Object.values(val) as VpLinkToken[];
+    return list.filter(
       (t) =>
-        t.ip === ip &&
         (t.status === 'completed' || t.status === 'used') &&
         (t.completed_at || t.created_at) >= dayStartMs
     ).length;
   }
 }
 
-export const dbStore = new FirebaseBackendStore();
+export const dbStore = new FirebaseRealtimeStore();

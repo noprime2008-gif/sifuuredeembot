@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Telegraf, Markup, Context } from 'telegraf';
-import { dbStore, BotUser } from '../server/db.js';
+import { dbStore, BotUser, ChannelConfig } from '../server/db.js';
 
 const MIN_VPLINK_SECONDS = 15;
 
@@ -21,7 +21,10 @@ function formatDuration(ms: number): string {
   return `${secs}s`;
 }
 
-async function ensureUserRecord(ctx: Context, referralId?: string): Promise<{ user: BotUser; isNew: boolean }> {
+async function ensureUserRecord(
+  ctx: Context,
+  referralId?: string
+): Promise<{ user: BotUser; isNew: boolean }> {
   const userId = String(ctx.from!.id);
   const username = getDisplayUsername(ctx);
   let user = await dbStore.getUser(userId);
@@ -74,14 +77,16 @@ function buildMainMenuKeyboard(vplinkPoints: number) {
   ]);
 }
 
-function buildForceJoinKeyboard(channels: { id: string; link: string }[]) {
+function buildForceJoinKeyboard(channels: ChannelConfig[]) {
   const rows: (ReturnType<typeof Markup.button.url> | ReturnType<typeof Markup.button.callback>)[][] =
-    channels.map((ch, idx) => [Markup.button.url(`📢 Join Channel ${idx + 1}`, ch.link)]);
+    channels.map((ch, idx) => [
+      Markup.button.url(`📢 Join Channel ${idx + 1}`, ch.invite_link),
+    ]);
   rows.push([Markup.button.callback('✅ Verify', 'verify_join')]);
   return Markup.inlineKeyboard(rows);
 }
 
-async function checkAllChannelsJoined(ctx: Context, channels: { id: string; link: string }[]): Promise<boolean> {
+async function checkAllChannelsJoined(ctx: Context, channels: ChannelConfig[]): Promise<boolean> {
   if (!channels.length) return true;
   const userId = ctx.from!.id;
   for (const ch of channels) {
@@ -102,7 +107,12 @@ async function checkAllChannelsJoined(ctx: Context, channels: { id: string; link
   return true;
 }
 
-async function generateShortVpLink(destinationUrl: string, apiKey: string, baseUrl: string, token: string): Promise<string> {
+async function generateShortVpLink(
+  destinationUrl: string,
+  apiKey: string,
+  baseUrl: string,
+  token: string
+): Promise<string> {
   const cleanBase = (baseUrl || 'https://vplink.in/api').trim();
   if (apiKey) {
     try {
@@ -119,7 +129,6 @@ async function generateShortVpLink(destinationUrl: string, apiKey: string, baseU
       console.warn('[VPLink] API request failed, using fallback URL:', (err as Error).message);
     }
   }
-  // Fallback when API key is not configured or API fails
   if (cleanBase.startsWith('http') && !cleanBase.endsWith('/api')) {
     return `${cleanBase}${cleanBase.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`;
   }
@@ -147,18 +156,22 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
       await ctx.reply('🚫 Your account is banned due to suspicious activity.');
       return null;
     }
-    const cfg = await dbStore.getConfig();
-    if (!user.has_verified && cfg.channels.length > 0) {
+    const channels = await dbStore.getChannels();
+    if (!user.has_verified) {
+      if (channels.length === 0) {
+        await ctx.reply('⚠️ No channels configured.');
+        return null;
+      }
       await ctx.reply(
         '🔒 Please join our channels first and click ✅ Verify to unlock the bot!',
-        buildForceJoinKeyboard(cfg.channels)
+        buildForceJoinKeyboard(channels)
       );
       return null;
     }
     return user;
   }
 
-  // /start and /start <referral_id>
+  // /start and /start <referral_id> — always reads /config/channels live from Firebase RTDB
   bot.start(async (ctx) => {
     const startPayload = 'startPayload' in ctx ? String(ctx.startPayload || '').trim() : '';
     const { user } = await ensureUserRecord(ctx, startPayload);
@@ -168,22 +181,31 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
       return;
     }
 
-    const cfg = await dbStore.getConfig();
-    if (!user.has_verified && cfg.channels.length > 0) {
+    const [channels, cfg] = await Promise.all([dbStore.getChannels(), dbStore.getConfig()]);
+
+    if (channels.length === 0) {
+      await ctx.reply(
+        `⚠️ No channels configured.${user.has_verified ? `\n\n💰 Your Balance: ${user.points} Points` : ''}`,
+        user.has_verified ? buildMainMenuKeyboard(cfg.vplink.points) : undefined
+      );
+      return;
+    }
+
+    if (!user.has_verified) {
       await ctx.reply(
         `👋 Welcome ${ctx.from.first_name || 'friend'}!\n\nTo get started and claim your +1 Welcome Point, please join all channels below and tap ✅ Verify.`,
-        buildForceJoinKeyboard(cfg.channels)
+        buildForceJoinKeyboard(channels)
       );
       return;
     }
 
     await ctx.reply(
       `👋 ${cfg.welcome_message}\n\n💰 Your Balance: ${user.points} Points`,
-      buildMainMenuKeyboard(cfg.vplink_points)
+      buildMainMenuKeyboard(cfg.vplink.points)
     );
   });
 
-  // Force join verification button
+  // Force join verification button — always reads /config/channels live
   bot.action('verify_join', async (ctx) => {
     await ctx.answerCbQuery().catch(() => {});
     const { user } = await ensureUserRecord(ctx);
@@ -192,12 +214,17 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
       return;
     }
 
-    const cfg = await dbStore.getConfig();
-    const joined = await checkAllChannelsJoined(ctx, cfg.channels);
+    const [channels, cfg] = await Promise.all([dbStore.getChannels(), dbStore.getConfig()]);
+    if (channels.length === 0) {
+      await ctx.reply('⚠️ No channels configured.');
+      return;
+    }
+
+    const joined = await checkAllChannelsJoined(ctx, channels);
     if (!joined) {
       await ctx.reply(
         "❌ You haven't joined all channels. Please join every channel above and tap ✅ Verify again.",
-        buildForceJoinKeyboard(cfg.channels)
+        buildForceJoinKeyboard(channels)
       );
       return;
     }
@@ -228,14 +255,14 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
 
       await ctx.reply(
         `✅ Verification complete! You received +1 Welcome Point.\n\n💰 Balance: ${points} Points`,
-        buildMainMenuKeyboard(cfg.vplink_points)
+        buildMainMenuKeyboard(cfg.vplink.points)
       );
       return;
     }
 
     await ctx.reply(
       `✅ You are already verified!\n\n💰 Balance: ${points} Points`,
-      buildMainMenuKeyboard(cfg.vplink_points)
+      buildMainMenuKeyboard(cfg.vplink.points)
     );
   });
 
@@ -257,7 +284,7 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
         `⏳ Next Redeem In: *${nextRedeemText}*`,
       {
         parse_mode: 'Markdown',
-        ...buildMainMenuKeyboard(cfg.vplink_points),
+        ...buildMainMenuKeyboard(cfg.vplink.points),
       }
     );
   }
@@ -283,9 +310,7 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
         `Total Referrals: *${user.referrals_count}*`,
       {
         parse_mode: 'Markdown',
-        ...Markup.inlineKeyboard([
-          [Markup.button.callback('⬅️ Back to Menu', 'menu_home')],
-        ]),
+        ...Markup.inlineKeyboard([[Markup.button.callback('⬅️ Back to Menu', 'menu_home')]]),
       }
     );
   }
@@ -302,22 +327,22 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
   });
 
   async function sendTasksList(ctx: Context, user: BotUser) {
-    const cfg = await dbStore.getConfig();
-    const tasks = (await dbStore.listTasks()).filter((t) => t.is_active);
-    const buttons: ReturnType<typeof Markup.button.callback | typeof Markup.button.url>[][] = [
-      [Markup.button.callback(`🔗 VPLink Task (${cfg.vplink_points} Points)`, 'start_vplink')],
-    ];
+    const [vpCfg, allTasks] = await Promise.all([
+      dbStore.getVpLinkConfig(),
+      dbStore.listTasks(),
+    ]);
+    const tasks = allTasks.filter((t) => t.is_active);
+    const buttons: (ReturnType<typeof Markup.button.callback> | ReturnType<typeof Markup.button.url>)[][] =
+      [[Markup.button.callback(`🔗 VPLink Task (${vpCfg.points} Points)`, 'start_vplink')]];
 
     let text = `📋 *Available Tasks*\n\nComplete tasks below to earn points:\n\n`;
-    text += `🔥 *Main Task:* VPLink Ad (+${cfg.vplink_points} Points)\n`;
+    text += `🔥 *Main Task:* VPLink Ad (+${vpCfg.points} Points)\n`;
 
     for (const task of tasks) {
       const done = user.completed_tasks.includes(task.id);
       text += `${done ? '✅' : '🎯'} *${task.title}* — +${task.points} Points ${done ? '(Done)' : ''}\n`;
       if (done) {
-        buttons.push([
-          Markup.button.callback(`✅ Done: ${task.title}`, `task_done:${task.id}`),
-        ]);
+        buttons.push([Markup.button.callback(`✅ Done: ${task.title}`, `task_done:${task.id}`)]);
       } else {
         buttons.push([
           Markup.button.url(task.button_text || 'Open Task', task.link),
@@ -382,15 +407,15 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
     );
   });
 
-  // VPLink Anti-Bypass Flow: Generate single-use token
+  // VPLink Anti-Bypass Flow: reads /config/vplink live
   bot.action('start_vplink', async (ctx) => {
     await ctx.answerCbQuery().catch(() => {});
     const user = await requireActiveVerifiedUser(ctx);
     if (!user) return;
 
-    const cfg = await dbStore.getConfig();
+    const vpCfg = await dbStore.getVpLinkConfig();
     const now = Date.now();
-    const cooldownMs = cfg.vplink_cooldown_seconds * 1000;
+    const cooldownMs = vpCfg.cooldown_seconds * 1000;
     if (user.last_vplink && now - user.last_vplink < cooldownMs) {
       const waitText = formatDuration(cooldownMs - (now - user.last_vplink));
       await ctx.reply(`⏳ VPLink cooldown active! You can complete another VPLink task in ${waitText}.`);
@@ -410,10 +435,10 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
     });
 
     const destination = `${appBaseUrl.replace(/\/+$/, '')}/verify.html?token=${encodeURIComponent(token)}`;
-    const vpUrl = await generateShortVpLink(destination, cfg.vplink_api_key, cfg.vplink_base_url, token);
+    const vpUrl = await generateShortVpLink(destination, vpCfg.api_key, vpCfg.base_url, token);
 
     await ctx.reply(
-      `🔗 *VPLink Task (+${cfg.vplink_points} Points)*\n\n` +
+      `🔗 *VPLink Task (+${vpCfg.points} Points)*\n\n` +
         `1️⃣ Tap *Open VPLink Ad* below and complete the ad steps.\n` +
         `2️⃣ Wait until you see the *Success!* page.\n` +
         `3️⃣ Come back here and tap *✅ Verify VPLink*.`,
@@ -433,9 +458,9 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
     const user = await requireActiveVerifiedUser(ctx);
     if (!user) return;
 
-    const cfg = await dbStore.getConfig();
+    const vpCfg = await dbStore.getVpLinkConfig();
     const now = Date.now();
-    const cooldownMs = cfg.vplink_cooldown_seconds * 1000;
+    const cooldownMs = vpCfg.cooldown_seconds * 1000;
     if (user.last_vplink && now - user.last_vplink < cooldownMs) {
       const waitText = formatDuration(cooldownMs - (now - user.last_vplink));
       await ctx.reply(`⏳ VPLink cooldown active! Try again in ${waitText}.`);
@@ -464,17 +489,17 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
     }
 
     await dbStore.updateVpLinkToken(latestToken.token, { status: 'used' });
-    const nextPoints = user.points + cfg.vplink_points;
+    const nextPoints = user.points + vpCfg.points;
     await dbStore.updateUser(user.telegram_id, {
       points: nextPoints,
       last_vplink: now,
     });
 
     await ctx.reply(
-      `🎉 VPLink Verified! You earned *+${cfg.vplink_points} Points*!\n💰 New Balance: *${nextPoints} Points*`,
+      `🎉 VPLink Verified! You earned *+${vpCfg.points} Points*!\n💰 New Balance: *${nextPoints} Points*`,
       {
         parse_mode: 'Markdown',
-        ...buildMainMenuKeyboard(cfg.vplink_points),
+        ...buildMainMenuKeyboard(vpCfg.points),
       }
     );
   });
@@ -486,7 +511,7 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
     if (user.points < cost) {
       await ctx.reply(
         `❌ You need ${cost} points. You have ${user.points} points. Do tasks to earn more!`,
-        buildMainMenuKeyboard(cfg.vplink_points)
+        buildMainMenuKeyboard(cfg.vplink.points)
       );
       return;
     }
@@ -542,7 +567,7 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
         `Commands: /start /points /tasks /refer /redeem /help`,
       {
         parse_mode: 'Markdown',
-        ...buildMainMenuKeyboard(cfg.vplink_points),
+        ...buildMainMenuKeyboard(cfg.vplink.points),
       }
     );
   }
@@ -561,13 +586,10 @@ export function createTelegramBot(botToken: string, appBaseUrl: string): Telegra
     const user = await requireActiveVerifiedUser(ctx);
     if (!user) return;
     const cfg = await dbStore.getConfig();
-    await ctx.reply(
-      `🏠 *Main Menu*\n💰 Current Balance: *${user.points} Points*`,
-      {
-        parse_mode: 'Markdown',
-        ...buildMainMenuKeyboard(cfg.vplink_points),
-      }
-    );
+    await ctx.reply(`🏠 *Main Menu*\n💰 Current Balance: *${user.points} Points*`, {
+      parse_mode: 'Markdown',
+      ...buildMainMenuKeyboard(cfg.vplink.points),
+    });
   });
 
   return bot;

@@ -1,32 +1,23 @@
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  query,
-  limit,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { Database, ref, onValue, set, update, push, remove, Unsubscribe } from 'firebase/database';
 
 export interface ChannelItem {
+  key: string;
   id: string;
-  link: string;
+  invite_link: string;
 }
 
-export interface AdminConfig {
+export interface VpLinkSettings {
+  api_key: string;
+  base_url: string;
+  points: number;
+  cooldown_seconds: number;
+}
+
+export interface BotSettings {
   redeem_cost: number;
   redeem_cooldown_seconds: number;
-  vplink_points: number;
-  vplink_cooldown_seconds: number;
-  vplink_api_key: string;
-  vplink_base_url: string;
   website_link: string;
   welcome_message: string;
-  channels: ChannelItem[];
-  updated_at?: number;
 }
 
 export interface AdminUserRecord {
@@ -79,192 +70,281 @@ export interface AdminRedeemHistoryRecord {
   timestamp: number;
 }
 
-export const INITIAL_CONFIG: AdminConfig = {
-  redeem_cost: 4,
-  redeem_cooldown_seconds: 3600,
-  vplink_points: 4,
-  vplink_cooldown_seconds: 86400,
-  vplink_api_key: '',
-  vplink_base_url: 'https://vplink.in/api',
-  website_link: 'https://example.com/redeem',
-  welcome_message:
-    'Welcome to VaultDrop! Join our channels, complete tasks, and redeem reward codes.',
-  channels: [
-    { id: '@channel_one', link: 'https://t.me/channel_one' },
-    { id: '@channel_two', link: 'https://t.me/channel_two' },
-  ],
+export const INITIAL_VPLINK: VpLinkSettings = {
+  api_key: '',
+  base_url: 'https://vplink.in/api',
+  points: 4,
+  cooldown_seconds: 86400,
 };
 
-function sanitizeId(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || `id_${Date.now()}`;
+export const INITIAL_SETTINGS: BotSettings = {
+  redeem_cost: 4,
+  redeem_cooldown_seconds: 3600,
+  website_link: '',
+  welcome_message: 'Welcome! Complete tasks, invite friends, and redeem reward codes.',
+};
+
+export function sanitizeRtdbKey(raw: string): string {
+  // RTDB keys cannot contain . $ # [ ] /
+  return raw.trim().replace(/[.$#\[\]\/]/g, '_').slice(0, 120) || `item_${Date.now()}`;
 }
 
-export async function fetchAllAdminData() {
-  const [configSnap, usersSnap, codesSnap, tasksSnap, tokensSnap, historySnap] =
-    await Promise.all([
-      getDoc(doc(db, 'config', 'main')).catch((e) =>
-        handleFirestoreError(e, OperationType.GET, 'config/main')
-      ),
-      getDocs(query(collection(db, 'users'), limit(500))).catch((e) =>
-        handleFirestoreError(e, OperationType.LIST, 'users')
-      ),
-      getDocs(query(collection(db, 'codes'), limit(500))).catch((e) =>
-        handleFirestoreError(e, OperationType.LIST, 'codes')
-      ),
-      getDocs(query(collection(db, 'tasks'), limit(200))).catch((e) =>
-        handleFirestoreError(e, OperationType.LIST, 'tasks')
-      ),
-      getDocs(query(collection(db, 'vplink_tokens'), limit(300))).catch((e) =>
-        handleFirestoreError(e, OperationType.LIST, 'vplink_tokens')
-      ),
-      getDocs(query(collection(db, 'redeem_history'), limit(300))).catch((e) =>
-        handleFirestoreError(e, OperationType.LIST, 'redeem_history')
-      ),
-    ]);
-
-  let config: AdminConfig = { ...INITIAL_CONFIG };
-  if (configSnap.exists()) {
-    config = { ...INITIAL_CONFIG, ...(configSnap.data() as AdminConfig) };
-  } else {
-    try {
-      await setDoc(doc(db, 'config', 'main'), {
-        ...INITIAL_CONFIG,
-        updated_at: Date.now(),
-      });
-    } catch (e) {
-      handleFirestoreError(e, OperationType.CREATE, 'config/main');
-    }
+export function subscribeAdminRealtime(
+  rtdb: Database,
+  callbacks: {
+    onChannels: (channels: ChannelItem[]) => void;
+    onVpLink: (vplink: VpLinkSettings) => void;
+    onSettings: (settings: BotSettings) => void;
+    onCodes: (codes: AdminCodeRecord[]) => void;
+    onTasks: (tasks: AdminTaskRecord[]) => void;
+    onUsers: (users: AdminUserRecord[]) => void;
+    onTokens: (tokens: AdminVpTokenRecord[]) => void;
+    onHistory: (history: AdminRedeemHistoryRecord[]) => void;
+    onError: (err: Error) => void;
   }
+): () => void {
+  const unsubs: Unsubscribe[] = [];
 
-  const users = usersSnap.docs.map((d) => d.data() as AdminUserRecord);
-  const codes = codesSnap.docs.map((d) => ({
-    id: d.id,
-    ...(d.data() as Omit<AdminCodeRecord, 'id'>),
-  }));
-  const tasks = tasksSnap.docs.map((d) => ({
-    id: d.id,
-    ...(d.data() as Omit<AdminTaskRecord, 'id'>),
-  }));
-  const tokens = tokensSnap.docs.map((d) => d.data() as AdminVpTokenRecord);
-  const history = historySnap.docs.map((d) => ({
-    id: d.id,
-    ...(d.data() as Omit<AdminRedeemHistoryRecord, 'id'>),
-  }));
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'config/channels'),
+      (snap) => {
+        const val = snap.val();
+        if (!val) {
+          callbacks.onChannels([]);
+          return;
+        }
+        if (Array.isArray(val)) {
+          callbacks.onChannels(
+            val
+              .filter(Boolean)
+              .map((item, idx) => ({
+                key: String(item.key || item.id || idx),
+                id: String(item.id || ''),
+                invite_link: String(item.invite_link || item.link || ''),
+              }))
+          );
+          return;
+        }
+        const list: ChannelItem[] = Object.entries(val as Record<string, Record<string, unknown>>).map(
+          ([key, item]) => ({
+            key,
+            id: String(item?.id || key),
+            invite_link: String(item?.invite_link || item?.link || ''),
+          })
+        );
+        callbacks.onChannels(list);
+      },
+      callbacks.onError
+    )
+  );
 
-  return { config, users, codes, tasks, tokens, history };
-}
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'config/vplink'),
+      (snap) => {
+        const val = snap.val() || {};
+        callbacks.onVpLink({
+          api_key: String(val.api_key ?? val.vplink_api_key ?? ''),
+          base_url: String(val.base_url ?? val.vplink_base_url ?? INITIAL_VPLINK.base_url),
+          points: Number(val.points ?? val.vplink_points ?? INITIAL_VPLINK.points),
+          cooldown_seconds: Number(
+            val.cooldown_seconds ?? val.vplink_cooldown_seconds ?? INITIAL_VPLINK.cooldown_seconds
+          ),
+        });
+      },
+      callbacks.onError
+    )
+  );
 
-export async function saveConfigDoc(cfg: AdminConfig) {
-  const payload: AdminConfig = {
-    redeem_cost: Math.max(1, Number(cfg.redeem_cost) || 4),
-    redeem_cooldown_seconds: Math.max(0, Number(cfg.redeem_cooldown_seconds) || 0),
-    vplink_points: Math.max(0, Number(cfg.vplink_points) || 0),
-    vplink_cooldown_seconds: Math.max(0, Number(cfg.vplink_cooldown_seconds) || 0),
-    vplink_api_key: String(cfg.vplink_api_key || '').slice(0, 256),
-    vplink_base_url: String(cfg.vplink_base_url || 'https://vplink.in/api').slice(0, 512),
-    website_link: String(cfg.website_link || '').slice(0, 512),
-    welcome_message: String(cfg.welcome_message || '').slice(0, 2000),
-    channels: (cfg.channels || []).slice(0, 20).map((ch) => ({
-      id: String(ch.id || '').trim().slice(0, 128),
-      link: String(ch.link || '').trim().slice(0, 512),
-    })),
-    updated_at: Date.now(),
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'config'),
+      (snap) => {
+        const val = snap.val() || {};
+        callbacks.onSettings({
+          redeem_cost: Number(val.redeem_cost ?? INITIAL_SETTINGS.redeem_cost),
+          redeem_cooldown_seconds: Number(
+            val.redeem_cooldown_seconds ?? INITIAL_SETTINGS.redeem_cooldown_seconds
+          ),
+          website_link: String(val.website_link ?? ''),
+          welcome_message: String(val.welcome_message ?? INITIAL_SETTINGS.welcome_message),
+        });
+      },
+      callbacks.onError
+    )
+  );
+
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'codes'),
+      (snap) => {
+        const val = snap.val() || {};
+        const list = Object.entries(val as Record<string, Omit<AdminCodeRecord, 'id'>>).map(
+          ([id, item]) => ({ ...item, id })
+        );
+        callbacks.onCodes(list);
+      },
+      callbacks.onError
+    )
+  );
+
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'tasks'),
+      (snap) => {
+        const val = snap.val() || {};
+        const list = Object.entries(val as Record<string, Omit<AdminTaskRecord, 'id'>>).map(
+          ([id, item]) => ({ ...item, id })
+        );
+        callbacks.onTasks(list);
+      },
+      callbacks.onError
+    )
+  );
+
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'users'),
+      (snap) => {
+        const val = snap.val() || {};
+        const list = Object.entries(val as Record<string, AdminUserRecord>).map(([id, item]) => ({
+          ...item,
+          telegram_id: id,
+          completed_tasks: Array.isArray(item.completed_tasks) ? item.completed_tasks : [],
+        }));
+        callbacks.onUsers(list);
+      },
+      callbacks.onError
+    )
+  );
+
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'vplink_tokens'),
+      (snap) => {
+        const val = snap.val() || {};
+        callbacks.onTokens(Object.values(val) as AdminVpTokenRecord[]);
+      },
+      callbacks.onError
+    )
+  );
+
+  unsubs.push(
+    onValue(
+      ref(rtdb, 'redeem_history'),
+      (snap) => {
+        const val = snap.val() || {};
+        const flat: AdminRedeemHistoryRecord[] = [];
+        for (const [userId, items] of Object.entries(
+          val as Record<string, Record<string, Omit<AdminRedeemHistoryRecord, 'id' | 'user_id'>>>
+        )) {
+          if (!items || typeof items !== 'object') continue;
+          for (const [pushId, entry] of Object.entries(items)) {
+            flat.push({
+              id: pushId,
+              user_id: userId,
+              code: String(entry.code || ''),
+              points_used: Number(entry.points_used || 0),
+              timestamp: Number(entry.timestamp || 0),
+            });
+          }
+        }
+        callbacks.onHistory(flat);
+      },
+      callbacks.onError
+    )
+  );
+
+  return () => {
+    unsubs.forEach((u) => u());
   };
-
-  try {
-    await setDoc(doc(db, 'config', 'main'), payload);
-    return payload;
-  } catch (e) {
-    handleFirestoreError(e, OperationType.WRITE, 'config/main');
-  }
 }
 
-export async function addBulkCodes(lines: string[]) {
+export async function addChannelToRtdb(rtdb: Database, channelId: string, inviteLink: string) {
+  const key = sanitizeRtdbKey(channelId);
+  await set(ref(rtdb, `config/channels/${key}`), {
+    id: channelId.trim(),
+    invite_link: inviteLink.trim(),
+  });
+}
+
+export async function removeChannelFromRtdb(rtdb: Database, channelKey: string) {
+  await remove(ref(rtdb, `config/channels/${channelKey}`));
+}
+
+export async function saveVpLinkToRtdb(rtdb: Database, vplink: VpLinkSettings) {
+  await set(ref(rtdb, 'config/vplink'), {
+    api_key: vplink.api_key.trim(),
+    base_url: vplink.base_url.trim() || 'https://vplink.in/api',
+    points: Math.max(0, Number(vplink.points) || 0),
+    cooldown_seconds: Math.max(0, Number(vplink.cooldown_seconds) || 0),
+  });
+}
+
+export async function saveBotSettingsToRtdb(rtdb: Database, settings: BotSettings) {
+  await update(ref(rtdb, 'config'), {
+    redeem_cost: Math.max(1, Number(settings.redeem_cost) || 4),
+    redeem_cooldown_seconds: Math.max(0, Number(settings.redeem_cooldown_seconds) || 0),
+    website_link: settings.website_link.trim(),
+    welcome_message: settings.welcome_message.trim(),
+    updated_at: Date.now(),
+  });
+}
+
+export async function addBulkCodesToRtdb(rtdb: Database, lines: string[]) {
   const now = Date.now();
-  const created: AdminCodeRecord[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const clean = lines[i].trim().slice(0, 128);
+  let count = 0;
+  for (const raw of lines) {
+    const clean = raw.trim();
     if (!clean) continue;
-    const id = sanitizeId(`code_${now}_${i}_${Math.random().toString(36).slice(2, 6)}`);
-    const payload = {
+    const codeRef = push(ref(rtdb, 'codes'));
+    await set(codeRef, {
       code: clean,
-      status: 'unused' as const,
+      status: 'unused',
       used_by: null,
       used_at: null,
       created_at: now,
-    };
-    try {
-      await setDoc(doc(db, 'codes', id), payload);
-      created.push({ id, ...payload });
-    } catch (e) {
-      handleFirestoreError(e, OperationType.CREATE, `codes/${id}`);
-    }
+    });
+    count++;
   }
-  return created;
+  return count;
 }
 
-export async function removeCode(codeId: string) {
-  try {
-    await deleteDoc(doc(db, 'codes', codeId));
-  } catch (e) {
-    handleFirestoreError(e, OperationType.DELETE, `codes/${codeId}`);
-  }
+export async function removeCodeFromRtdb(rtdb: Database, codeId: string) {
+  await remove(ref(rtdb, `codes/${codeId}`));
 }
 
-export async function saveTaskDoc(
+export async function saveTaskToRtdb(
+  rtdb: Database,
   task: Omit<AdminTaskRecord, 'id' | 'created_at'>,
   existingId?: string,
   existingCreatedAt?: number
-): Promise<AdminTaskRecord> {
-  const id = existingId || sanitizeId(`task_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`);
-  const createdAt = existingCreatedAt || Date.now();
+) {
   const payload = {
-    title: String(task.title || '').trim().slice(0, 140),
-    link: String(task.link || '').trim().slice(0, 512),
-    button_text: String(task.button_text || 'Open Task').trim().slice(0, 64),
+    title: task.title.trim(),
+    link: task.link.trim(),
+    button_text: task.button_text.trim() || 'Open Task',
     points: Math.max(0, Number(task.points) || 0),
     is_active: Boolean(task.is_active),
-    created_at: createdAt,
+    created_at: existingCreatedAt || Date.now(),
   };
-  try {
-    if (existingId) {
-      await updateDoc(doc(db, 'tasks', id), payload);
-    } else {
-      await setDoc(doc(db, 'tasks', id), payload);
-    }
-    return { id, ...payload };
-  } catch (e) {
-    handleFirestoreError(e, existingId ? OperationType.UPDATE : OperationType.CREATE, `tasks/${id}`);
+  if (existingId) {
+    await update(ref(rtdb, `tasks/${existingId}`), payload);
+  } else {
+    const taskRef = push(ref(rtdb, 'tasks'));
+    await set(taskRef, payload);
   }
 }
 
-export async function removeTask(taskId: string) {
-  try {
-    await deleteDoc(doc(db, 'tasks', taskId));
-  } catch (e) {
-    handleFirestoreError(e, OperationType.DELETE, `tasks/${taskId}`);
-  }
+export async function removeTaskFromRtdb(rtdb: Database, taskId: string) {
+  await remove(ref(rtdb, `tasks/${taskId}`));
 }
 
-export async function updateUserDoc(user: AdminUserRecord) {
-  const safeId = sanitizeId(user.telegram_id);
-  const payload: AdminUserRecord = {
-    telegram_id: safeId,
-    username: String(user.username || 'unknown').slice(0, 128),
-    points: Math.max(0, Math.min(1000000, Number(user.points) || 0)),
-    referrals_count: Math.max(0, Number(user.referrals_count) || 0),
-    referred_by: user.referred_by || null,
-    has_verified: Boolean(user.has_verified),
-    completed_tasks: (user.completed_tasks || []).slice(0, 200),
-    last_redeem: Number(user.last_redeem) || 0,
-    last_vplink: Number(user.last_vplink) || 0,
-    is_banned: Boolean(user.is_banned),
-    joined_at: Number(user.joined_at) || Date.now(),
-  };
-  try {
-    await setDoc(doc(db, 'users', safeId), payload);
-    return payload;
-  } catch (e) {
-    handleFirestoreError(e, OperationType.UPDATE, `users/${safeId}`);
-  }
+export async function updateUserInRtdb(
+  rtdb: Database,
+  telegramId: string,
+  patch: Partial<AdminUserRecord>
+) {
+  await update(ref(rtdb, `users/${telegramId}`), patch);
 }

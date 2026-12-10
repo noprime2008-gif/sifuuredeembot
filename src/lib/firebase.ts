@@ -1,100 +1,80 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps, getApp, FirebaseApp } from 'firebase/app';
 import {
   getAuth,
+  Auth,
   GoogleAuthProvider,
   signInWithPopup,
   signInWithEmailAndPassword,
   signOut,
 } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
-import { getDatabase } from 'firebase/database';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { getDatabase, Database } from 'firebase/database';
 
-export const ADMIN_EMAIL = 'noprime2008@gmail.com';
-
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
-export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const rtdb =
-  'databaseURL' in firebaseConfig && (firebaseConfig as { databaseURL?: string }).databaseURL
-    ? getDatabase(app)
-    : null;
-export const googleProvider = new GoogleAuthProvider();
-
-export enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
+export interface FirebaseClientBundle {
+  app: FirebaseApp;
+  auth: Auth;
+  rtdb: Database | null;
+  adminEmail: string;
+  firebaseConfigured: boolean;
+  databaseURL: string;
 }
 
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
-}
+let cachedBundle: FirebaseClientBundle | null = null;
+const googleProvider = new GoogleAuthProvider();
 
-export function handleFirestoreError(
-  error: unknown,
-  operationType: OperationType,
-  path: string | null
-): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
-}
+export async function initFirebaseClient(): Promise<FirebaseClientBundle> {
+  if (cachedBundle) return cachedBundle;
 
-export async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+  const res = await fetch('/api/config', { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error('Failed to load /api/config from server.');
   }
+  const data = (await res.json()) as {
+    firebaseConfig: {
+      apiKey: string;
+      authDomain: string;
+      databaseURL: string;
+      projectId: string;
+      storageBucket: string;
+      messagingSenderId: string;
+      appId: string;
+      measurementId?: string;
+    };
+    adminEmail: string;
+    firebaseConfigured: boolean;
+  };
+
+  if (!data.firebaseConfig?.apiKey) {
+    throw new Error(
+      'Server /api/config returned missing apiKey. Set FIREBASE_CONFIG and FIREBASE_DATABASE_URL in environment variables.'
+    );
+  }
+
+  const app = getApps().length ? getApp() : initializeApp(data.firebaseConfig);
+  const auth = getAuth(app);
+  const rtdb = data.firebaseConfig.databaseURL
+    ? getDatabase(app, data.firebaseConfig.databaseURL)
+    : null;
+
+  cachedBundle = {
+    app,
+    auth,
+    rtdb,
+    adminEmail: data.adminEmail || 'noprime2008@gmail.com',
+    firebaseConfigured: Boolean(data.firebaseConfigured && rtdb),
+    databaseURL: data.firebaseConfig.databaseURL || '',
+  };
+
+  return cachedBundle;
 }
 
-if (typeof window !== 'undefined') {
-  testConnection();
-}
-
-export async function loginWithGoogle() {
+export async function loginWithGoogle(auth: Auth) {
   return signInWithPopup(auth, googleProvider);
 }
 
-export async function loginWithEmail(email: string, password: string) {
+export async function loginWithEmail(auth: Auth, email: string, password: string) {
   return signInWithEmailAndPassword(auth, email, password);
 }
 
-export async function logoutAdmin() {
+export async function logoutAdmin(auth: Auth) {
   return signOut(auth);
 }
